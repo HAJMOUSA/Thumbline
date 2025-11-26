@@ -1,0 +1,11 @@
+
+# Ignore the Debug build output except allow the two loader config files
+Debug/*
+!Debug/ti_msp_dl_config.c
+!Debug/ti_msp_dl_config.h
+
+# Common editor/build artifacts (optional)
+.vs/
+*.o
+*.out
+*.map
