@@ -1,0 +1,9 @@
+"./fft_processor.o"
+"./logging.o"
+"./main.o"
+"./ti_msp_dl_config.o"
+"./startup_mspm0g310x_ticlang.o"
+"./signal_analyzer.o"
+-l"./device_linker.cmd"
+-ldevice.cmd.genlibs
+-llibc.a
