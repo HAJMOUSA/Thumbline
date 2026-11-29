@@ -8,7 +8,6 @@
  * - UART character and string output
  * - Number formatting (integer and float)
  * - Multiple data output formats (table, CSV, summary)
- * - FFT result logging
  * - System status messages
  */
 
@@ -17,8 +16,6 @@
 
 #include <stdint.h>
 #include <stdbool.h>
-#include "fft_processor.h"
-#include "signal_analyzer.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -97,19 +94,6 @@ void LOG_PrintStartup(void);
 void LOG_PrintDataCollectionStatus(bool isComplete);
 
 /**
- * @brief Print FFT processing status messages
- * @param isComplete true if processing complete, false if starting
- */
-void LOG_PrintFFTStatus(bool isComplete);
-
-/**
- * @brief Print FFT result for a channel
- * @param channel Channel number (0 or 1)
- * @param result Pointer to FFT result structure
- */
-void LOG_PrintFFTResult(int channel, FFTResult* result);
-
-/**
  * @brief Print cycle separator
  */
 void LOG_PrintCycleSeparator(void);
@@ -158,13 +142,6 @@ void LOG_SetFormat(LogFormat format);
  * @return Current logging format
  */
 LogFormat LOG_GetFormat(void);
-
-/**
- * @brief Print a SignalResult (generic analyzer output)
- * @param label Optional label (e.g., channel or method name prefix)
- * @param result Pointer to SignalResult to print
- */
-void LOG_PrintSignalResult(const char* label, const SignalResult* result);
 
 /**
  * @brief Print a 64-bit unsigned integer

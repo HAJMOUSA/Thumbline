@@ -7,7 +7,6 @@
 
 #include "logging.h"
 #include "ti_msp_dl_config.h"
-#include "signal_analyzer.h"
 
 /* Module Variables */
 static LogFormat currentFormat = LOG_FORMAT_CSV;
@@ -197,29 +196,6 @@ void LOG_PrintDataCollectionStatus(bool isComplete) {
     }
 }
 
-/**
- * @brief Print FFT processing status messages
- */
-void LOG_PrintFFTStatus(bool isComplete) {
-    if (isComplete) {
-        LOG_PutString("FFT processing complete. Entering continuous mode.\r\n");
-    } else {
-        LOG_PutString("Processing FFT analysis for 10kHz tone detection...\r\n");
-    }
-}
-
-/**
- * @brief Print FFT result for a channel
- */
-void LOG_PrintFFTResult(int channel, FFTResult* result) {
-    if (result == NULL) return;
-    
-    LOG_PutString("CH");
-    LOG_PrintNumber(channel);
-    LOG_PutString(": 10kHz = ");
-    LOG_PrintNumber((uint32_t)result->magnitude_rms_mV);
-    LOG_PutString("mV\r\n");
-}
 
 /**
  * @brief Print cycle separator
@@ -353,31 +329,4 @@ void LOG_SetFormat(LogFormat format) {
  */
 LogFormat LOG_GetFormat(void) {
     return currentFormat;
-}
-
-/**
- * @brief Print a SignalResult structure (generic analyzer output)
- */
-void LOG_PrintSignalResult(const char* label, const SignalResult* result) {
-    if (result == NULL) {
-        LOG_PutString("SignalResult: NULL\r\n");
-        return;
-    }
-
-    if (label != NULL) {
-        LOG_PutString(label);
-        LOG_PutString(": ");
-    }
-
-    LOG_PutString("Method=");
-    LOG_PutString(SignalAnalyzer_GetMethodName(result->method_used));
-    LOG_PutString(", V_rms=");
-    LOG_PrintNumber((uint32_t)result->magnitude_rms_mV);
-    LOG_PutString("mV, dBV=");
-    LOG_PrintFloat(result->magnitude_dbv, 2);
-    LOG_PutString(", MagSq=");
-    LOG_PrintUint64(result->magnitude_squared);
-    LOG_PutString(", Cycles=");
-    LOG_PrintNumber(result->processing_cycles);
-    LOG_PutString("\r\n");
 }

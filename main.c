@@ -34,11 +34,17 @@
  * ThumpLine ADC Configuration - Working Implementation
  * 
  * ADC Configuration Summary:
- * - ADC0 (Channel 1, PA26): Timer-triggered, DMA-enabled, FIFO mode
- * - ADC1 (Channel 3, PA18): Timer-triggered, DMA-enabled, FIFO mode  
- * - Timer: 25μs period (40kHz), triggers both ADCs simultaneously
- * - Sample Size: 512 samples per channel
- * 
+ * - ADC0 (Channel 1, PA26 = SENSOR1_CH2): Timer-triggered, DMA, FIFO mode
+ * - ADC1 (Channel 3, PA18 = SENSOR1_CH1): Timer-triggered, DMA, FIFO mode
+ * - TIMG7 triggers both ADCs together every SAMPLE_TIMER_NOMINAL cycles
+ *   (1024 -> 31.25 kHz), putting the 7812.5 Hz source at exactly fs/4.
+ *   Frequency tracking trims the period by a few counts to follow the tone.
+ *
+ * Signal processing (signal_analyzer.c):
+ * - Gapless ping-pong DMA chunks of 512 samples (~16.4 ms) per channel
+ * - Hann-windowed I/Q detection over 2048-sample blocks (~65.5 ms, 23 Hz
+ *   noise bandwidth), then a 3-block running average (~200 ms response)
+ *
  * LED Debug Indicators:
  * - BLUE LED (PA12):  Timer sampling events (hardware toggle via events)
  * - GREEN LED (PA17): Centered position; idle heartbeat fade via TIMA1 PWM
@@ -56,10 +62,11 @@
  *   out to both pins with IOMUX inversion to get complementary drive.
  *
  * DMA Configuration:
- * - DMA Channel 0: ADC0 → gADC0Samples buffer
- * - DMA Channel 1: ADC1 → gADC1Samples buffer
- * - Transfer Size: 256 words (512 samples unpacked from FIFO)
- * 
+ * - DMA Channel 0: ADC0 -> gADC0Buf[2] (ping-pong), Channel 1: ADC1 -> gADC1Buf[2]
+ * - Transfer Size: 256 words (512 samples, two 12-bit samples per FIFO word)
+ * - The DMA-done ISR re-arms the other buffer at once; the ADC FIFO (12
+ *   samples, ~380 us) covers the ISR latency, so no samples are lost.
+ *
  * UART Configuration (TODO):
  * - Configure UART in SysConfig (115200 baud recommended)
  * - Update UART_putChar() function with SysConfig-generated instance name
@@ -68,20 +75,32 @@
  */
 
 #include "ti_msp_dl_config.h"
-#include "fft_processor.h"
 #include "signal_analyzer.h"
 #include <stdio.h>
 #include <math.h>
 #include "logging.h"
-#define ADC_SAMPLE_SIZE (512)
 #define LENGTH_MM (36.0/2.0f)  /* Physical span used to scale normalized position */
 
-/* Sampling timer period in CPU cycles: fs = CPUCLK_FREQ / SAMPLE_TIMER_CYCLES
- * (1035 -> 30.92 kHz, Goertzel bin 128/512 -> 7.73 kHz demodulation). */
-#define SAMPLE_TIMER_CYCLES (1035U)
+/* Sampling timer period in CPU cycles: fs = CPUCLK_FREQ / period, and the
+ * detector sits at fs/4. 1024 -> 31.25 kHz -> 7812.5 Hz. */
+#define SAMPLE_TIMER_NOMINAL (1024U)
 
-/* One ADC buffer = SAMPLE_TIMER_CYCLES * ADC_SAMPLE_SIZE CPU cycles (~16.6 ms) */
-#define BUFFER_CYCLES     ((uint64_t)SAMPLE_TIMER_CYCLES * ADC_SAMPLE_SIZE)
+/* Frequency tracking: trim the period to keep the tone at fs/4. One count is
+ * ~7.6 Hz at 7.8 kHz; the limits allow +-1.6% (internal oscillator + source). */
+#define SAMPLE_TIMER_MIN     (1008U)
+#define SAMPLE_TIMER_MAX     (1040U)
+#define TRACK_MIN_COHERENCE  (0.7f)   /* only follow a clean tone */
+#define TRACK_MIN_mV         (5.0f)   /* ch0+ch1 RMS in the discriminator band */
+#define TRACK_DEADBAND_STEPS (0.6f)   /* ignore errors under 0.6 count */
+#define TRACK_MAX_STEP       (8)      /* counts per block */
+
+/* Detection threshold on ch0+ch1 averaged RMS. 35 mV RMS keeps the detection
+ * point of the old 50 mV figure, which was really peak volts (41% high). */
+#define RMS_THRESHOLD_mV     (35)
+#define AVG_WINDOW_BLOCKS    (3U)     /* x 65.5 ms blocks -> ~200 ms response */
+
+/* One DMA chunk = SAMPLE_TIMER_NOMINAL * SA_CHUNK CPU cycles (~16.4 ms) */
+#define BUFFER_CYCLES     ((uint64_t)SAMPLE_TIMER_NOMINAL * SA_CHUNK)
 #define MS_TO_BUFFERS(ms) ((uint32_t)((((uint64_t)(ms) * CPUCLK_FREQ / 1000U) + \
                                        (BUFFER_CYCLES / 2U)) / BUFFER_CYCLES))
 
@@ -97,20 +116,21 @@
 #define LED_PWM_INST        TIMA1
 #define LED_PWM_PERIOD      (1000U)
 
-/* When FIFO is enabled, two 12bit samples are compacted into a single 32bit word */
-#define ADC_FIFO_SAMPLES (ADC_SAMPLE_SIZE / 2)
+/* Ping-pong DMA buffers: DMA fills gADCxBuf[gADCxFill] while the main loop
+ * processes the other one. Two 12-bit samples per 32-bit FIFO word. */
+static uint16_t gADC0Buf[2][SA_CHUNK];
+static uint16_t gADC1Buf[2][SA_CHUNK];
+static volatile uint8_t  gADC0Fill = 0, gADC1Fill = 0;
+static volatile uint32_t gADC0Chunks = 0, gADC1Chunks = 0;  /* completed chunks */
 
-/* DMA transfers 32-bit words, each containing 2x 12-bit samples */
-uint16_t gADC0Samples[ADC_SAMPLE_SIZE];       /* Final 16-bit sample buffer */
-uint16_t gADC1Samples[ADC_SAMPLE_SIZE];
-volatile bool gADC0Done;
-volatile bool gADC1Done;
+static uint32_t gSampleCycles = SAMPLE_TIMER_NOMINAL;
 
 /* Chirp control parameters */
 static bool gChirpEnabled = true;
 static float gChirpDeadband = 1.0f;             /* Deadband in mm */
-static const float gBufferRate_Hz = ((float)SAMPLING_RATE / (float)ADC_SAMPLE_SIZE); /* buffer updates per second */
-static uint32_t gChirpToggleInterval = 0;       /* buffers per toggle */
+static const float gChunkRate_Hz =              /* main-loop ticks per second (~61) */
+    (float)CPUCLK_FREQ / ((float)SAMPLE_TIMER_NOMINAL * (float)SA_CHUNK);
+static uint32_t gChirpToggleInterval = 0;       /* chunks per toggle */
 static uint32_t gChirpToggleCount = 0;
 static bool gPWMOn = false;
 typedef enum { CHIRP_OFF = 0, CHIRP_CONST, CHIRP_POS, CHIRP_NEG } ChirpMode;
@@ -300,8 +320,8 @@ static void SetLEDsForPosition(float position_mm, bool active) {
     }
 }
 
-/* Chirp selection based on channel difference */
-static void Chirp_Update(float position_mm, bool active) {
+/* Chirp mode from position, once per measurement block */
+static void Chirp_SetMode(float position_mm, bool active) {
     if (!gChirpEnabled || !active) {
         StopPWM();
         gChirpToggleInterval = 0;
@@ -310,34 +330,41 @@ static void Chirp_Update(float position_mm, bool active) {
         return;
     }
 
-    /* Decide chirp mode: 0 = constant tone, >0 = modulated at target Hz */
-    float targetChirpHz = 0.0f;
+    /* 0 Hz = constant tone, otherwise the tone is gated at that rate */
+    float targetChirpHz;
+    ChirpMode mode;
     if (position_mm > gChirpDeadband) {
         targetChirpHz = 10.0f;   /* positive diff: chirp at 10 Hz */
-        gChirpMode = CHIRP_POS;
+        mode = CHIRP_POS;
     } else if (position_mm < -gChirpDeadband) {
         targetChirpHz = 6.0f;    /* negative diff: chirp at 6 Hz */
-        gChirpMode = CHIRP_NEG;
+        mode = CHIRP_NEG;
     } else {
         targetChirpHz = 0.0f;    /* within deadband: constant tone */
-        gChirpMode = CHIRP_CONST;
+        mode = CHIRP_CONST;
     }
+
+    if (mode == gChirpMode) {
+        return;                  /* keep the running chirp phase */
+    }
+    gChirpMode = mode;
+    gChirpToggleCount = 0;
+    StartPWM();
 
     if (targetChirpHz <= 0.0f) {
-        /* Inside deadband: solid tone */
-        StartPWM();
         gChirpToggleInterval = 0;
-        gChirpToggleCount = 0;
         return;
     }
+    /* Chunks per toggle (half-period): 10 Hz -> 3 (10.2 Hz), 6 Hz -> 5 (6.1 Hz) */
+    uint32_t interval = (uint32_t)((gChunkRate_Hz / (targetChirpHz * 2.0f)) + 0.5f);
+    gChirpToggleInterval = (interval == 0U) ? 1U : interval;
+}
 
-    /* Compute buffers per toggle (half-period) */
-    float togglesPerSecond = targetChirpHz * 2.0f;
-    uint32_t interval = (uint32_t)((gBufferRate_Hz / togglesPerSecond) + 0.5f);
-    if (interval == 0) interval = 1;
-    gChirpToggleInterval = interval;
-
-    /* Toggle PWM with buffer cadence */
+/* Gate the tone on/off at the chirp rate, once per DMA chunk */
+static void Chirp_Tick(void) {
+    if (gChirpToggleInterval == 0U) {
+        return;
+    }
     if (++gChirpToggleCount >= gChirpToggleInterval) {
         gChirpToggleCount = 0;
         if (gPWMOn) {
@@ -346,6 +373,46 @@ static void Chirp_Update(float position_mm, bool active) {
             StartPWM();
         }
     }
+}
+
+static float SampleRate_Hz(void) {
+    return (float)CPUCLK_FREQ / (float)gSampleCycles;
+}
+
+/* Keep the tone at fs/4 by trimming the sample-timer period.
+ * Returns true if the period changed (the current block is then mixed-rate). */
+static bool Tracking_Update(const SignalResult *r) {
+    if (r->coherence < TRACK_MIN_COHERENCE || r->wideRms_mV < TRACK_MIN_mV) {
+        return false;
+    }
+    /* d(fs/4)/dL = -CPUCLK/(4 L^2): ~-7.6 Hz per count at L = 1024 */
+    float stepHz = (float)CPUCLK_FREQ / (4.0f * (float)gSampleCycles * (float)gSampleCycles);
+    float counts = r->freqError_Hz / stepHz;
+    if (fabsf(counts) < TRACK_DEADBAND_STEPS) {
+        return false;
+    }
+    int32_t delta = (int32_t)(counts + ((counts > 0.0f) ? 0.5f : -0.5f));
+    if (delta > TRACK_MAX_STEP)  delta = TRACK_MAX_STEP;
+    if (delta < -TRACK_MAX_STEP) delta = -TRACK_MAX_STEP;
+
+    int32_t next = (int32_t)gSampleCycles - delta;   /* tone high -> shorter period */
+    if (next < (int32_t)SAMPLE_TIMER_MIN) next = (int32_t)SAMPLE_TIMER_MIN;
+    if (next > (int32_t)SAMPLE_TIMER_MAX) next = (int32_t)SAMPLE_TIMER_MAX;
+    if ((uint32_t)next == gSampleCycles) {
+        return false;
+    }
+
+    gSampleCycles = (uint32_t)next;
+    SetTimerClockCycles(gSampleCycles);
+
+    LOG_PutString("Retune: df=");
+    LOG_PrintFloat(r->freqError_Hz, 1);
+    LOG_PutString("Hz -> period ");
+    LOG_PrintNumber(gSampleCycles);
+    LOG_PutString(", detector ");
+    LOG_PrintFloat(SampleRate_Hz() / 4.0f, 1);
+    LOG_PutString("Hz\r\n");
+    return true;
 }
 
 /* Simple busy-wait delay using CPU cycles */
@@ -382,20 +449,59 @@ static void RunStartupLEDCycle(void) {
     DL_GPIO_setPins(GPIO_LED1_PORT, GPIO_LED1_GREEN_PIN | GPIO_LED1_RED_PIN);
 }
 
-void SetupDMA0(void) {
-    /* Configure DMA Channel 0 for ADC0 */
+/* Point a DMA channel at the next ping-pong buffer (SA_CHUNK samples) */
+static void ArmDMA0(uint16_t *dest) {
     DL_DMA_setSrcAddr(DMA, DMA_CH0_CHAN_ID, (uint32_t)DL_ADC12_getFIFOAddress(ADC12_0_INST));
-    DL_DMA_setDestAddr(DMA, DMA_CH0_CHAN_ID, (uint32_t)&gADC0Samples[0]);
-    DL_DMA_setTransferSize(DMA, DMA_CH0_CHAN_ID, ADC_FIFO_SAMPLES);
+    DL_DMA_setDestAddr(DMA, DMA_CH0_CHAN_ID, (uint32_t)dest);
+    DL_DMA_setTransferSize(DMA, DMA_CH0_CHAN_ID, SA_CHUNK / 2U);
     DL_DMA_enableChannel(DMA, DMA_CH0_CHAN_ID);
 }
 
-void SetupDMA1(void) {
-    /* Configure DMA Channel 1 for ADC1 */
+static void ArmDMA1(uint16_t *dest) {
     DL_DMA_setSrcAddr(DMA, DMA_CH1_CHAN_ID, (uint32_t)DL_ADC12_getFIFOAddress(ADC12_1_INST));
-    DL_DMA_setDestAddr(DMA, DMA_CH1_CHAN_ID, (uint32_t)&gADC1Samples[0]);
-    DL_DMA_setTransferSize(DMA, DMA_CH1_CHAN_ID, ADC_FIFO_SAMPLES);
+    DL_DMA_setDestAddr(DMA, DMA_CH1_CHAN_ID, (uint32_t)dest);
+    DL_DMA_setTransferSize(DMA, DMA_CH1_CHAN_ID, SA_CHUNK / 2U);
     DL_DMA_enableChannel(DMA, DMA_CH1_CHAN_ID);
+}
+
+/* Once per block: average, log, and drive LEDs/chirp from the result.
+ * Returns true while a position signal is present. */
+static bool ReportBlock(const SignalResult *r, RunningAverage *avgCh0, RunningAverage *avgCh1) {
+    int16_t avg_mV0 = RunningAverage_AddSample(avgCh0, (int16_t)(r->rms_mV[0] + 0.5f));
+    int16_t avg_mV1 = RunningAverage_AddSample(avgCh1, (int16_t)(r->rms_mV[1] + 0.5f));
+    bool active = false;
+
+    LOG_PutString("AVG CH0=");
+    LOG_PrintNumber((uint32_t)avg_mV0);
+    LOG_PutString("mV, AVG CH1=");
+    LOG_PrintNumber((uint32_t)avg_mV1);
+    LOG_PutString("mV");
+
+    int32_t totalRms = (int32_t)avg_mV0 + (int32_t)avg_mV1;
+    if (totalRms >= RMS_THRESHOLD_mV) {
+        active = true;
+        int32_t diff = (int32_t)avg_mV0 - (int32_t)avg_mV1;
+        int32_t diffAbs = diff < 0 ? -diff : diff;
+        LOG_PutString(", DIFF=");
+        LOG_PrintNumber((uint32_t)diffAbs);
+        LOG_PutString("mV");
+
+        /* Position = (ch0 - ch1) / (ch0 + ch1) */
+        float position_mm = ((float)diff / (float)totalRms) * LENGTH_MM;
+
+        Chirp_SetMode(position_mm, true);
+        SetLEDsForPosition(position_mm, true);
+
+        LOG_PutString(", POS=");
+        LOG_PrintFloat(position_mm, 2);
+        LOG_PutString("mm");
+    } else {
+        LOG_PutString(", DIFF=N/A (below threshold)");
+        Chirp_SetMode(0.0f, false);
+        SetLEDsForPosition(0.0f, false);
+    }
+    LOG_PutString("\r\n");
+    return active;
 }
 int main(void) {
 
@@ -408,146 +514,85 @@ int main(void) {
   RunStartupLEDCycle();  /* One quick active-low LED sweep (~0.3 s) before continuing */
   LOG_Init();
   LOG_PrintStartup();
-  /*Setup the timer and tweak to match 25 us*/
-  //SetTimerClockCycles(809);  // Current: 25μs period (10Khz)
-  SetTimerClockCycles(SAMPLE_TIMER_CYCLES);  /* 30.92 kHz fs -> 7.73 kHz demod */
-  
-  
-  /* DMA setup and configuration */
-  SetupDMA0();
-  SetupDMA1();
-  
-  /* Setup interrupts on device */
-  NVIC_EnableIRQ(ADC12_0_INST_INT_IRQN);  /* Enable ADC0 interrupt */
-  NVIC_EnableIRQ(ADC12_1_INST_INT_IRQN);  /* Enable ADC1 interrupt */  
+  SetTimerClockCycles(gSampleCycles);  /* 31.25 kHz fs -> 7812.5 Hz detector */
 
-  gADC0Done = false;
-  gADC1Done = false;
+  /* Build the Hann table before sampling starts */
+  SignalAnalyzer_Init();
+  RunningAverage avgCh0, avgCh1;
+  RunningAverage_Init(&avgCh0, AVG_WINDOW_BLOCKS);
+  RunningAverage_Init(&avgCh1, AVG_WINDOW_BLOCKS);
 
-  //Start conversion
+  /* DMA fills buffer 0 first; the ISRs ping-pong from there */
+  ArmDMA0(gADC0Buf[0]);
+  ArmDMA1(gADC1Buf[0]);
+  NVIC_EnableIRQ(ADC12_0_INST_INT_IRQN);
+  NVIC_EnableIRQ(ADC12_1_INST_INT_IRQN);
+
   DL_ADC12_startConversion(ADC12_0_INST);
   DL_ADC12_startConversion(ADC12_1_INST);
-  
-  /* Start timer - BLUE LED should toggle automatically via events */
-  DL_TimerG_startCounter(TIMER_0_INST); 
+  DL_TimerG_startCounter(TIMER_0_INST);
 
-  /* start the PWM Timers*/
-  StartPWM(); 
-    /* Wait for both ADC buffers to be filled */
-    while (false == gADC0Done || false == gADC1Done) {
-        __WFE();
-    }
-    
-    SignalResult fft_result, goertzel_result, quad_result;
-    RunningAverage avgCh0, avgCh1;
-    const uint8_t avgWindowSize = 10;  /* configurable running average window */
-    const int16_t rmsThreshold_mV = 50; /* minimum combined RMS to show diff */
-    
-    // Initialize signal analyzer
-    SignalAnalyzer_Init();
-    RunningAverage_Init(&avgCh0, avgWindowSize);
-    RunningAverage_Init(&avgCh1, avgWindowSize);
-    
-    // Compare all methods on ADC0 data
-    SignalAnalyzer_CompareAll(gADC0Samples, &fft_result, &goertzel_result, &quad_result);
+  StartPWM();   /* short boot beep; the first block result sets the chirp */
 
-    while (1) {
-        /* Check if we have new data to print */
-        while (false == gADC0Done || false == gADC1Done) {
-        __WFE();
-        }        
-        
-        bool positionActive = false;
+  uint32_t processed = 0;
+  bool positionActive = false;
+  SignalResult result;
 
-        /* Process signal analysis directly */
-        if (FFT_IsEnabled()) {
-            SignalResult result0, result1;
-            
-            // Process with Goertzel method (fastest)
-            SignalAnalyzer_ProcessBuffer(gADC0Samples, ANALYSIS_GOERTZEL, &result0);
-            SignalAnalyzer_ProcessBuffer(gADC1Samples, ANALYSIS_GOERTZEL, &result1);
+  while (1) {
+      /* Wait until both channels have a new chunk */
+      while (gADC0Chunks == processed || gADC1Chunks == processed) {
+          __WFE();
+      }
+      uint32_t c0 = gADC0Chunks;
+      uint32_t c1 = gADC1Chunks;
+      if (c0 != processed + 1U || c1 != processed + 1U) {
+          /* Fell behind and a buffer was overwritten: resync, drop the block */
+          processed = (c0 < c1) ? c0 : c1;
+          SignalAnalyzer_Restart();
+          continue;
+      }
+      processed++;
 
-            // Apply running average to RMS mV and update dBV accordingly
-            int16_t avg_mV0 = RunningAverage_AddSample(&avgCh0, result0.magnitude_rms_mV);
-            int16_t avg_mV1 = RunningAverage_AddSample(&avgCh1, result1.magnitude_rms_mV);
-            result0.magnitude_rms_mV = avg_mV0;
-            result1.magnitude_rms_mV = avg_mV1;
-            result0.magnitude_dbv = SignalAnalyzer_ConvertToDBV((float)avg_mV0 / 1000.0f);
-            result1.magnitude_dbv = SignalAnalyzer_ConvertToDBV((float)avg_mV1 / 1000.0f);
-            
-            // Log averaged results and channel difference when above threshold
-            LOG_PutString("AVG CH0=");
-            LOG_PrintNumber((uint32_t)avg_mV0);
-            LOG_PutString("mV, AVG CH1=");
-            LOG_PrintNumber((uint32_t)avg_mV1);
-            LOG_PutString("mV");
+      Chirp_Tick();
 
-            int32_t totalRms = (int32_t)avg_mV0 + (int32_t)avg_mV1;
-            if (totalRms >= rmsThreshold_mV) {
-                positionActive = true;
-                int32_t diff = (int32_t)avg_mV0 - (int32_t)avg_mV1;
-                int32_t diffAbs = diff < 0 ? -diff : diff;
-                LOG_PutString(", DIFF=");
-                LOG_PrintNumber((uint32_t)diffAbs);
-                LOG_PutString("mV");
+      /* The finished buffer is the one DMA is not filling */
+      const uint16_t *ch0 = gADC0Buf[gADC0Fill ^ 1U];
+      const uint16_t *ch1 = gADC1Buf[gADC1Fill ^ 1U];
+      if (SignalAnalyzer_ProcessChunk(ch0, ch1, SampleRate_Hz(), &result)) {
+          positionActive = ReportBlock(&result, &avgCh0, &avgCh1);
+          if (Tracking_Update(&result)) {
+              SignalAnalyzer_Restart();   /* next block starts at the new rate */
+          }
+      }
 
-                /* Position = (ch0 - ch1) / (ch0 + ch1) */
-                float position = 0.0f;
-                if (totalRms != 0) {
-                    position = (float)diff / (float)totalRms;
-                }
-                float position_mm = position * LENGTH_MM;
-
-                /* Update chirp based on normalized position */
-                Chirp_Update(position_mm, true);
-
-                /* LEDs reflect position */
-                SetLEDsForPosition(position_mm, true);
-
-                LOG_PutString(", POS=");
-                LOG_PrintFloat(position_mm, 2);
-                LOG_PutString("mm");
-            } else {
-                LOG_PutString(", DIFF=N/A (below threshold)");
-                Chirp_Update(0.0f, false);  /* below threshold -> PWM off */
-                SetLEDsForPosition(0.0f, false);
-            }
-            LOG_PutString("\r\n");
-        }
-
-        /* Position LEDs already show life while a signal is present
-         * (SetLEDsForPosition stops the heartbeat in that case) */
-        if (!positionActive) {
-            Heartbeat_Update();
-        }
-
-        /* Reset flags and restart DMA for next data collection cycle */
-        gADC0Done = false;
-        gADC1Done = false;
-        SetupDMA0();
-        SetupDMA1();
-
-    }
+      /* Position LEDs already show life while a signal is present
+       * (SetLEDsForPosition stops the heartbeat in that case) */
+      if (!positionActive) {
+          Heartbeat_Update();
+      }
+  }
 }
 
-/* ADC12_0 interrupt handler - properly named according to config */
+/* ADC DMA-done ISRs: switch to the other buffer and re-arm at once, so
+ * sampling is gapless; the main loop processes the buffer just filled. */
 void ADC12_0_INST_IRQHandler(void) {
   switch (DL_ADC12_getPendingInterrupt(ADC12_0_INST)) {
   case DL_ADC12_IIDX_DMA_DONE:
-    gADC0Done = true;
-    /* Don't restart DMA immediately - let main loop handle it */
+    gADC0Fill ^= 1U;
+    ArmDMA0(gADC0Buf[gADC0Fill]);
+    gADC0Chunks++;
     break;
   default:
     break;
   }
 }
 
-/* ADC12_1 interrupt handler - properly named according to config */
 void ADC12_1_INST_IRQHandler(void) {
   switch (DL_ADC12_getPendingInterrupt(ADC12_1_INST)) {
   case DL_ADC12_IIDX_DMA_DONE:
-    gADC1Done = true;
-    /* Don't restart DMA immediately - let main loop handle it */
+    gADC1Fill ^= 1U;
+    ArmDMA1(gADC1Buf[gADC1Fill]);
+    gADC1Chunks++;
     break;
   default:
     break;
