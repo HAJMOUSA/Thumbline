@@ -30,7 +30,7 @@ extern "C" {
 /* ADC Configuration */
 #define ADC_BITS (12)              // 12-bit ADC
 #define ADC_MAX_VALUE (4095)       // 2^12 - 1
-#define ADC_VREF (3.3f)            // 3.3V reference voltage
+#define ADC_VREF (3.0f)            // VDDA = MCU rail, 3.0 V (IC2, VSET high)
 #define ADC_LSB (ADC_VREF / ADC_MAX_VALUE)  // LSB value in volts
 #define ADC_CENTER (ADC_MAX_VALUE / 2)      // Center point (2047.5 ≈ 2048)
 

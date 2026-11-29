@@ -115,8 +115,6 @@ SYSCONFIG_WEAK void SYSCFG_DL_GPIO_init(void)
 
     DL_GPIO_initPeripheralOutputFunction(GPIO_PWM_0_C0_IOMUX,GPIO_PWM_0_C0_IOMUX_FUNC);
     DL_GPIO_enableOutput(GPIO_PWM_0_C0_PORT, GPIO_PWM_0_C0_PIN);
-    DL_GPIO_initPeripheralOutputFunction(GPIO_PWM_0_C1_IOMUX,GPIO_PWM_0_C1_IOMUX_FUNC);
-    DL_GPIO_enableOutput(GPIO_PWM_0_C1_PORT, GPIO_PWM_0_C1_PIN);
 
     DL_GPIO_initPeripheralOutputFunction(
         GPIO_UART_0_IOMUX_TX, GPIO_UART_0_IOMUX_TX_FUNC);
@@ -125,6 +123,8 @@ SYSCONFIG_WEAK void SYSCFG_DL_GPIO_init(void)
 
     DL_GPIO_initDigitalOutput(GPIO_LED0_BLUE_IOMUX);
 
+    DL_GPIO_initDigitalOutput(GPIO_PWR_EN_IOMUX);
+
     DL_GPIO_initDigitalOutput(GPIO_LED1_GREEN_IOMUX);
 
     DL_GPIO_initDigitalOutput(GPIO_LED1_RED_IOMUX);
@@ -132,7 +132,9 @@ SYSCONFIG_WEAK void SYSCFG_DL_GPIO_init(void)
     DL_GPIO_clearPins(GPIOA, GPIO_LED0_BLUE_PIN |
 		GPIO_LED1_GREEN_PIN |
 		GPIO_LED1_RED_PIN);
+    DL_GPIO_setPins(GPIOA, GPIO_PWR_EN_PIN);
     DL_GPIO_enableOutput(GPIOA, GPIO_LED0_BLUE_PIN |
+		GPIO_PWR_EN_PIN |
 		GPIO_LED1_GREEN_PIN |
 		GPIO_LED1_RED_PIN);
 
@@ -166,7 +168,7 @@ static const DL_TimerG_ClockConfig gPWM_0ClockConfig = {
 static const DL_TimerG_PWMConfig gPWM_0Config = {
     .pwmMode = DL_TIMER_PWM_MODE_EDGE_ALIGN,
     .period = 8000,
-    .isTimerWithFourCC = true,
+    .isTimerWithFourCC = false,
     .startTimer = DL_TIMER_STOP,
 };
 
@@ -188,18 +190,11 @@ SYSCONFIG_WEAK void SYSCFG_DL_PWM_0_init(void) {
     DL_TimerG_setCaptCompUpdateMethod(PWM_0_INST, DL_TIMER_CC_UPDATE_METHOD_IMMEDIATE, DL_TIMERG_CAPTURE_COMPARE_0_INDEX);
     DL_TimerG_setCaptureCompareValue(PWM_0_INST, 4000, DL_TIMER_CC_0_INDEX);
 
-    DL_TimerG_setCaptureCompareOutCtl(PWM_0_INST, DL_TIMER_CC_OCTL_INIT_VAL_LOW,
-		DL_TIMER_CC_OCTL_INV_OUT_DISABLED, DL_TIMER_CC_OCTL_SRC_FUNCVAL,
-		DL_TIMERG_CAPTURE_COMPARE_1_INDEX);
-
-    DL_TimerG_setCaptCompUpdateMethod(PWM_0_INST, DL_TIMER_CC_UPDATE_METHOD_IMMEDIATE, DL_TIMERG_CAPTURE_COMPARE_1_INDEX);
-    DL_TimerG_setCaptureCompareValue(PWM_0_INST, 4000, DL_TIMER_CC_1_INDEX);
-
     DL_TimerG_enableClock(PWM_0_INST);
 
 
     
-    DL_TimerG_setCCPDirection(PWM_0_INST , DL_TIMER_CC0_OUTPUT | DL_TIMER_CC1_OUTPUT );
+    DL_TimerG_setCCPDirection(PWM_0_INST , DL_TIMER_CC0_OUTPUT );
 
 
 }

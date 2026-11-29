@@ -21,7 +21,7 @@ static QuadratureDetector quadratureCh0, quadratureCh1;
 #define ADC_BITS (12)
 #define ADC_MAX_VALUE (4095)
 // ADC_CENTER is defined in fft_processor.h
-#define ADC_VREF (3.3f)
+#define ADC_VREF (3.0f)  /* VDDA = MCU rail, 3.0 V (IC2, VSET high) */
 #define ADC_LSB (ADC_VREF / ADC_MAX_VALUE)
 
 /* Goertzel Algorithm Constants */

@@ -88,12 +88,6 @@ extern "C" {
 #define GPIO_PWM_0_C0_IOMUX                                      (IOMUX_PINCM53)
 #define GPIO_PWM_0_C0_IOMUX_FUNC                     IOMUX_PINCM53_PF_TIMG0_CCP0
 #define GPIO_PWM_0_C0_IDX                                    DL_TIMER_CC_0_INDEX
-/* GPIO defines for channel 1 */
-#define GPIO_PWM_0_C1_PORT                                                 GPIOA
-#define GPIO_PWM_0_C1_PIN                                          DL_GPIO_PIN_6
-#define GPIO_PWM_0_C1_IOMUX                                      (IOMUX_PINCM11)
-#define GPIO_PWM_0_C1_IOMUX_FUNC                     IOMUX_PINCM11_PF_TIMG0_CCP1
-#define GPIO_PWM_0_C1_IDX                                    DL_TIMER_CC_1_INDEX
 
 
 
@@ -177,6 +171,12 @@ extern "C" {
 /* Defines for BLUE: GPIOA.12 with pinCMx 34 on package pin 13 */
 #define GPIO_LED0_BLUE_PIN                                      (DL_GPIO_PIN_12)
 #define GPIO_LED0_BLUE_IOMUX                                     (IOMUX_PINCM34)
+/* Port definition for Pin Group GPIO_PWR */
+#define GPIO_PWR_PORT                                                    (GPIOA)
+
+/* Defines for EN: GPIOA.27 with pinCMx 60 on package pin 2 */
+#define GPIO_PWR_EN_PIN                                         (DL_GPIO_PIN_27)
+#define GPIO_PWR_EN_IOMUX                                        (IOMUX_PINCM60)
 /* Port definition for Pin Group GPIO_LED1 */
 #define GPIO_LED1_PORT                                                   (GPIOA)
 

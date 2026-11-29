@@ -41,9 +41,20 @@
  * 
  * LED Debug Indicators:
  * - BLUE LED (PA12):  Timer sampling events (hardware toggle via events)
- * - GREEN LED (PA17): ADC1 DMA transfer complete 
- * - RED LED (PA27):   Reserved for future use
- * 
+ * - GREEN LED (PA17): Centered position; idle heartbeat fade via TIMA1 PWM
+ * - RED LED (PA22):   Positive position indicator
+ *
+ * Power control:
+ * - PA27 (GPIO_PWR_EN): drives IC2 VSET (high = MCU rail 3.0 V) and IC3 EN
+ *   (+5 V boost for the analog front end and RGB LED). Driven high by
+ *   SYSCFG_DL_init(); R26 (100k) pulls it low when not driven.
+ *
+ * Buzzer (LS1, differential between PA23 and PA5):
+ * - PA23: TIMG0 CCP0 (PWM_0, configured in SysConfig)
+ * - PA5:  same TIMG0 CCP0 signal, inverted in IOMUX (see InitBuzzerMirror)
+ *   PA5 and PA23 are both CCP0 on every shared timer, so one CCP is fanned
+ *   out to both pins with IOMUX inversion to get complementary drive.
+ *
  * DMA Configuration:
  * - DMA Channel 0: ADC0 → gADC0Samples buffer
  * - DMA Channel 1: ADC1 → gADC1Samples buffer
@@ -60,9 +71,31 @@
 #include "fft_processor.h"
 #include "signal_analyzer.h"
 #include <stdio.h>
+#include <math.h>
 #include "logging.h"
 #define ADC_SAMPLE_SIZE (512)
 #define LENGTH_MM (36.0/2.0f)  /* Physical span used to scale normalized position */
+
+/* Sampling timer period in CPU cycles: fs = CPUCLK_FREQ / SAMPLE_TIMER_CYCLES
+ * (1035 -> 30.92 kHz, Goertzel bin 128/512 -> 7.73 kHz demodulation). */
+#define SAMPLE_TIMER_CYCLES (1035U)
+
+/* One ADC buffer = SAMPLE_TIMER_CYCLES * ADC_SAMPLE_SIZE CPU cycles (~16.6 ms) */
+#define BUFFER_CYCLES     ((uint64_t)SAMPLE_TIMER_CYCLES * ADC_SAMPLE_SIZE)
+#define MS_TO_BUFFERS(ms) ((uint32_t)((((uint64_t)(ms) * CPUCLK_FREQ / 1000U) + \
+                                       (BUFFER_CYCLES / 2U)) / BUFFER_CYCLES))
+
+/* Idle heartbeat: green LED breathes (fade in + fade out) once per period.
+ * At 100% peak the average is ~0.7 mA with R31 = 340R (~70 uA with 3.4k);
+ * lower HEARTBEAT_PEAK_PCT or HEARTBEAT_FADE_MS to save current. */
+#define HEARTBEAT_PERIOD_MS (5000U)
+#define HEARTBEAT_FADE_MS   (1500U)   /* fade in + fade out together */
+#define HEARTBEAT_PEAK_PCT  (100U)
+
+/* Green LED PWM: TIMA1 CCP0 on PA17, BUSCLK/32 = 1 MHz -> 1 kHz PWM.
+ * Set up in code: SysConfig cannot share PA17 with the GPIO_LED1 GREEN pin. */
+#define LED_PWM_INST        TIMA1
+#define LED_PWM_PERIOD      (1000U)
 
 /* When FIFO is enabled, two 12bit samples are compacted into a single 32bit word */
 #define ADC_FIFO_SAMPLES (ADC_SAMPLE_SIZE / 2)
@@ -87,6 +120,23 @@ static ChirpMode gChirpMode = CHIRP_OFF;
 static void DisableVrefOutput(void) {
     DL_VREF_reset(VREF);
     DL_VREF_disablePower(VREF);
+}
+
+/* Time for +5 V boost (IC3), 5V_Filtered (R3/C1/C2) and the 1.66 V VREF
+ * divider to settle after PA27 goes high in SYSCFG_DL_init(). */
+#define POWER_SETTLE_MS (20U)
+
+static void WaitForPowerRails(void) {
+    delay_cycles((CPUCLK_FREQ / 1000U) * POWER_SETTLE_MS);
+}
+
+/* Route TIMG0 CCP0 to PA5 as well, inverted in IOMUX, so LS1 sees PA23 and
+ * its complement on PA5 (full differential swing). */
+static void InitBuzzerMirror(void) {
+    DL_GPIO_initPeripheralOutputFunctionFeatures(IOMUX_PINCM10,
+        IOMUX_PINCM10_PF_TIMG0_CCP0, DL_GPIO_INVERSION_ENABLE,
+        DL_GPIO_RESISTOR_NONE, DL_GPIO_DRIVE_STRENGTH_LOW, DL_GPIO_HIZ_DISABLE);
+    DL_GPIO_enableOutput(GPIOA, DL_GPIO_PIN_5);
 }
 
 /* Disable SysConfig-generated GPIO subscribers so LEDs are software-controlled */
@@ -132,8 +182,109 @@ void SetTimerClockCycles(uint32_t clockCycles) {
     }
   }
 
+/* ---- Green LED fade (heartbeat) ----
+ * PA17 is normally a GPIO (GPIO_LED1 GREEN). During a fade it is handed to
+ * TIMA1 CCP0, then handed back and the timer clock is gated off.
+ * Edge-aligned down counting: output is high while count > CC, low after,
+ * and the LED (anode on +5 V) is lit while the pin is low, so
+ * LED on-fraction = CC / LED_PWM_PERIOD. */
+static bool gGreenFadeActive = false;
+static uint32_t gHeartbeatCount = 0;
+
+static void GreenPWM_Init(void) {
+    static const DL_TimerA_ClockConfig clockConfig = {
+        .clockSel    = DL_TIMER_CLOCK_BUSCLK,
+        .divideRatio = DL_TIMER_CLOCK_DIVIDE_1,
+        .prescale    = 31U,                      /* 32 MHz / 32 = 1 MHz */
+    };
+    static const DL_TimerA_PWMConfig pwmConfig = {
+        .pwmMode           = DL_TIMER_PWM_MODE_EDGE_ALIGN,
+        .period            = LED_PWM_PERIOD,
+        .isTimerWithFourCC = false,
+        .startTimer        = DL_TIMER_STOP,
+    };
+
+    DL_TimerA_reset(LED_PWM_INST);
+    DL_TimerA_enablePower(LED_PWM_INST);
+    delay_cycles(POWER_STARTUP_DELAY);
+
+    DL_TimerA_setClockConfig(LED_PWM_INST, (DL_TimerA_ClockConfig *) &clockConfig);
+    DL_TimerA_initPWMMode(LED_PWM_INST, (DL_TimerA_PWMConfig *) &pwmConfig);
+    DL_TimerA_setCounterControl(LED_PWM_INST, DL_TIMER_CZC_CCCTL0_ZCOND,
+        DL_TIMER_CAC_CCCTL0_ACOND, DL_TIMER_CLC_CCCTL0_LCOND);
+    DL_TimerA_setCaptureCompareOutCtl(LED_PWM_INST, DL_TIMER_CC_OCTL_INIT_VAL_HIGH,
+        DL_TIMER_CC_OCTL_INV_OUT_DISABLED, DL_TIMER_CC_OCTL_SRC_FUNCVAL,
+        DL_TIMERA_CAPTURE_COMPARE_0_INDEX);
+    /* New CC takes effect at the next zero event: glitch-free level changes */
+    DL_TimerA_setCaptCompUpdateMethod(LED_PWM_INST, DL_TIMER_CC_UPDATE_METHOD_ZERO_EVT,
+        DL_TIMERA_CAPTURE_COMPARE_0_INDEX);
+    DL_TimerA_setCaptureCompareValue(LED_PWM_INST, 1U, DL_TIMER_CC_0_INDEX);
+    DL_TimerA_setCCPDirection(LED_PWM_INST, DL_TIMER_CC0_OUTPUT);
+}
+
+static void GreenFade_Begin(void) {
+    DL_TimerA_enableClock(LED_PWM_INST);
+    DL_TimerA_setCaptureCompareValue(LED_PWM_INST, 1U, DL_TIMER_CC_0_INDEX);
+    DL_TimerA_startCounter(LED_PWM_INST);
+    DL_GPIO_initPeripheralOutputFunction(GPIO_LED1_GREEN_IOMUX,
+        IOMUX_PINCM39_PF_TIMA1_CCP0);           /* PA17 -> TIMA1 CCP0 */
+    gGreenFadeActive = true;
+}
+
+static void GreenFade_End(void) {
+    if (!gGreenFadeActive) {
+        return;
+    }
+    DL_GPIO_setPins(GPIO_LED1_PORT, GPIO_LED1_GREEN_PIN);  /* off level first */
+    DL_GPIO_initDigitalOutput(GPIO_LED1_GREEN_IOMUX);       /* PA17 -> GPIO */
+    DL_TimerA_stopCounter(LED_PWM_INST);
+    DL_TimerA_disableClock(LED_PWM_INST);
+    gGreenFadeActive = false;
+}
+
+/* level: 0..1 perceived brightness; squared for a gamma-like response */
+static void GreenFade_SetLevel(float level) {
+    float duty = level * level * ((float)HEARTBEAT_PEAK_PCT / 100.0f);
+    uint32_t cc = (uint32_t)(duty * (float)LED_PWM_PERIOD + 0.5f);
+    if (cc < 1U) {
+        cc = 1U;
+    } else if (cc > LED_PWM_PERIOD - 1U) {
+        cc = LED_PWM_PERIOD - 1U;
+    }
+    DL_TimerA_setCaptureCompareValue(LED_PWM_INST, cc, DL_TIMER_CC_0_INDEX);
+}
+
+/* Idle heartbeat, called once per ADC buffer (~16.6 ms). Timing comes from the
+ * buffer cadence, so the breathing stopping also means sampling/DMA stalled. */
+static void Heartbeat_Update(void) {
+    const uint32_t fadeBuffers = MS_TO_BUFFERS(HEARTBEAT_FADE_MS);
+
+    if (gHeartbeatCount < fadeBuffers) {
+        if (!gGreenFadeActive) {
+            GreenFade_Begin();
+        }
+        /* Raised cosine 0 -> 1 -> 0 across the fade window */
+        float phase = (float)(gHeartbeatCount + 1U) / (float)(fadeBuffers + 1U);
+        GreenFade_SetLevel(0.5f * (1.0f - cosf(6.2831853f * phase)));
+    } else {
+        GreenFade_End();
+    }
+    if (++gHeartbeatCount >= MS_TO_BUFFERS(HEARTBEAT_PERIOD_MS)) {
+        gHeartbeatCount = 0;
+    }
+}
+
+/* Return PA17 to GPIO and restart the heartbeat cycle from the beginning */
+static void Heartbeat_Stop(void) {
+    GreenFade_End();
+    gHeartbeatCount = 0;
+}
+
 /* LED status based on position (mm) */
 static void SetLEDsForPosition(float position_mm, bool active) {
+    if (active) {
+        Heartbeat_Stop();   /* position display needs PA17 back as GPIO */
+    }
     /* Active-low LEDs: set high = off */
     DL_GPIO_setPins(GPIO_LED1_PORT, GPIO_LED1_RED_PIN | GPIO_LED1_GREEN_PIN);
     DL_GPIO_setPins(GPIO_LED0_PORT, GPIO_LED0_BLUE_PIN);
@@ -248,15 +399,18 @@ void SetupDMA1(void) {
 }
 int main(void) {
 
-  SYSCFG_DL_init();
+  SYSCFG_DL_init();     /* Also drives PA27 high: MCU 3.0 V + 5 V boost on */
+  WaitForPowerRails();
   DisableVrefOutput();  /* Prevent VREF from driving PA23 so PWM can use it */
+  InitBuzzerMirror();   /* PA5 = inverted copy of PA23 (TIMG0 CCP0) */
+  GreenPWM_Init();      /* TIMA1 ready for the heartbeat fade (clock gated) */
   DisableLEDSubscribers(); /* Turn off event-driven LED toggling */
   RunStartupLEDCycle();  /* One quick active-low LED sweep (~0.3 s) before continuing */
   LOG_Init();
   LOG_PrintStartup();
   /*Setup the timer and tweak to match 25 us*/
   //SetTimerClockCycles(809);  // Current: 25μs period (10Khz)
-  SetTimerClockCycles(1035);  // Current: 25μs period (7.8125Khz)
+  SetTimerClockCycles(SAMPLE_TIMER_CYCLES);  /* 30.92 kHz fs -> 7.73 kHz demod */
   
   
   /* DMA setup and configuration */
@@ -303,6 +457,8 @@ int main(void) {
         __WFE();
         }        
         
+        bool positionActive = false;
+
         /* Process signal analysis directly */
         if (FFT_IsEnabled()) {
             SignalResult result0, result1;
@@ -328,6 +484,7 @@ int main(void) {
 
             int32_t totalRms = (int32_t)avg_mV0 + (int32_t)avg_mV1;
             if (totalRms >= rmsThreshold_mV) {
+                positionActive = true;
                 int32_t diff = (int32_t)avg_mV0 - (int32_t)avg_mV1;
                 int32_t diffAbs = diff < 0 ? -diff : diff;
                 LOG_PutString(", DIFF=");
@@ -357,7 +514,13 @@ int main(void) {
             }
             LOG_PutString("\r\n");
         }
-        
+
+        /* Position LEDs already show life while a signal is present
+         * (SetLEDsForPosition stops the heartbeat in that case) */
+        if (!positionActive) {
+            Heartbeat_Update();
+        }
+
         /* Reset flags and restart DMA for next data collection cycle */
         gADC0Done = false;
         gADC1Done = false;
