@@ -26,8 +26,8 @@ The sensor finds where a modulated light spot falls along a line of photodiodes.
 ```mermaid
 flowchart TB
     SRC["7.8125 kHz<br/>modulated light"] --> PD["8 × BPW34S<br/>332 Ω ladder"]
-    PD -->|CHAN1| A1["Stage 1 TIA<br/>2.8 kΩ"] --> B1["Stage 2 ×11<br/>HPF 796 Hz"] -->|SENSOR1_CH1| ADC1["ADC1 ch3<br/>PA18"]
-    PD -->|CHAN2| A2["Stage 1 TIA<br/>2.8 kΩ"] --> B2["Stage 2 ×11<br/>HPF 796 Hz"] -->|SENSOR1_CH2| ADC0["ADC0 ch1<br/>PA26"]
+    PD -->|CHAN1| A1["Stage 1 TIA<br/>100 kΩ ∥ 100 pF"] --> B1["Stage 2 ×50<br/>HPF 796 Hz, LPF 15.9 kHz"] -->|SENSOR1_CH1| ADC1["ADC1 ch3<br/>PA18"]
+    PD -->|CHAN2| A2["Stage 1 TIA<br/>100 kΩ ∥ 100 pF"] --> B2["Stage 2 ×50<br/>HPF 796 Hz, LPF 15.9 kHz"] -->|SENSOR1_CH2| ADC0["ADC0 ch1<br/>PA26"]
     TIM["TIMG7<br/>31.25 kHz"] -.trigger.-> ADC0 & ADC1
     ADC0 & ADC1 -->|"ping-pong DMA"| DSP["fs/4 I/Q detector<br/>+ frequency tracking"]
     DSP --> POS["Position"] --> UI["RGB LED · buzzer · UART"]
@@ -126,16 +126,28 @@ The table above assumes all the light lands on one diode. A real beam spreads ov
 
 Each channel is two inverting stages on one AD8606 (dual, 10 MHz GBW, rail-to-rail), both referenced to VREF.
 
+> **Rework, December 2026 (oscillation fix).** The front end oscillated on the board. To fix it, the feedback network of **both stages on both channels** was changed to **100 kΩ ∥ 100 pF**: R15/R16 and R20/R21 → 100 kΩ, C7/C8 and C11/C12 → 100 pF (the only value to hand). This raises the gain about 97× and replaces the 470 pF anti-alias proposal. The values below are the reworked ones; the original values are kept in brackets for reference. The figures compare both.
+
 ```
  CHAN1_INPUT ─┬─ R11 1k ─ GND
               │
               └─ C4 220n ─ R13 10Ω ─┬─(−)U1A                 ┌─ C9 100n ─ R17 2k ─┬─(−)U2A
                                     │      ├──── V1 ─────────┘                    │      ├── V2 ─ R32 4.02k ─ PA18 (ADC1)
                        VREF ──────(+)      │                         VREF ──────(+)      │
-                                    └─ R15 2.8k ∥ C7 10p ─┘                       └─ R20 22.1k ∥ C11 10p→470p ─┘
+                                    └─ R15 100k ∥ C7 100p ─┘                      └─ R20 100k ∥ C11 100p ─┘
+                                       (was 2.8k ∥ 10p)                              (was 22.1k ∥ 10p)
 ```
 
 Channel 2 is identical (R12, C5, R14, R16, C8, C10, R18, R21, C12, R22 → PA26).
+
+| Part | Original | Rework (fitted) |
+|---|---|---|
+| R15, R16 (stage-1 feedback) | 2.8 kΩ | **100 kΩ** |
+| C7, C8 (stage-1 feedback) | 10 pF | **100 pF** |
+| R20, R21 (stage-2 feedback) | 22.1 kΩ | **100 kΩ** |
+| C11, C12 (stage-2 feedback) | 10 pF (470 pF proposed) | **100 pF** |
+
+The 100 pF dielectric and tolerance aren't recorded. Use C0G/NP0 if possible; see 4.2 for why the two channels' capacitors should match.
 
 ### 4.1 What each part does
 
@@ -144,28 +156,33 @@ Channel 2 is identical (R12, C5, R14, R16, C8, C10, R18, R21, C12, R22 → PA26)
 | R11/R12 | 1 kΩ | DC return for the photocurrent, so DC from ambient light flows to ground and never reaches the amplifier |
 | C4/C5 | 220 nF | Couple only the AC photocurrent into stage 1. With R11 they form a 716 Hz high-pass that removes DC and 100/120 Hz flicker |
 | R13/R14 | 10 Ω | Small series isolation into the summing node |
-| R15/R16 ∥ C7/C8 | 2.8 kΩ ∥ 10 pF | Stage-1 transimpedance: 2.8 mV per µA. The capacitor sets a 5.7 MHz pole and adds phase margin |
+| R15/R16 ∥ C7/C8 | 100 kΩ ∥ 100 pF (was 2.8 kΩ ∥ 10 pF) | Stage-1 transimpedance: 100 mV per µA at low frequency. The capacitor sets a 15.9 kHz pole and gives the loop a large phase margin (4.5) |
 | C9/C10 + R17/R18 | 100 nF + 2 kΩ | Stage-2 input: a second high-pass at 796 Hz, and it sets the gain |
-| R20/R21 ∥ C11/C12 | 22.1 kΩ ∥ 10 pF (470 pF proposed) | Stage-2 gain of 22.1k/2k = ×11.05. The capacitor sets the low-pass (anti-alias) corner |
+| R20/R21 ∥ C11/C12 | 100 kΩ ∥ 100 pF (was 22.1 kΩ ∥ 10 pF) | Stage-2 gain of 100k/2k = ×50. The capacitor sets a second 15.9 kHz low-pass (anti-alias) pole |
 | R22/R32 | 4.02 kΩ | Isolates the op-amp from the ADC sampling capacitor and limits current into the pin if the 3.0 V rail is lower than the op-amp output |
 
 ### 4.2 Gain
 
-| Stage | Gain at 7.8125 kHz |
-|---|---|
-| Input split: share of photocurrent entering C4 | 98.6% (C4 + R13 = 94 Ω against R11 = 1 kΩ) |
-| Stage 1 | 2.8 kΩ (2.8 mV/µA) |
-| Stage 2 | ×11.05 (20.9 dB) |
-| **Total, C11 = 10 pF (as built)** | **30.5 mV/µA** (89.7 dBΩ) |
-| **Total, C11 = 470 pF (proposed)** | **26.6 mV/µA** (−1.2 dB) |
+Values from the model in [make_figures.py](make_figures.py), which includes the 15.9 kHz poles and the AD8606's finite 10 MHz GBW (at a closed-loop gain of ×50 to ×100 it costs a few percent at 7.8 kHz).
 
-Think of the front end in terms of photocurrent. Voltage gain "from CHAN1_INPUT" is misleading, because C4 + R13 is only 94 Ω, so the paper gain 2.8k/10 × 11 has no physical meaning.
+| Stage | Original, gain at 7.8125 kHz | Rework, gain at 7.8125 kHz |
+|---|---|---|
+| Input split: share of photocurrent entering C4 | 98.6% (C4 + R13 = 94 Ω against R11 = 1 kΩ) | same |
+| Stage 1 | 2.8 kΩ (2.8 mV/µA) | 73.4 kΩ (100 kΩ less the 15.9 kHz pole and GBW) |
+| Stage 2 | ×11.05 (20.9 dB) | ×40.7 (32.2 dB; ×50 less the pole and GBW) |
+| **Total** | **30.5 mV/µA** (89.7 dBΩ) | **2946 mV/µA** (129.4 dBΩ) |
+
+The rework is **×97 (+39.7 dB)** compared with the original build, and ×111 compared with the 470 pF proposal (26.6 mV/µA).
+
+Think of the front end in terms of photocurrent. Voltage gain "from CHAN1_INPUT" is misleading, because C4 + R13 is only 94 Ω, so a paper gain such as R15/R13 × R20/R17 has no physical meaning.
+
+**Channel matching.** With the poles at 15.9 kHz, the gain at 7.8 kHz depends on the capacitors: each pole changes the gain by 0.19 × ΔC/C. A 10% difference in one 100 pF part gives about 2% gain mismatch between channels; both stages together can give about 4%, which shifts the centre reading by up to about 0.4 mm (ratio × 18 mm). 1% resistors don't matter here. Matched C0G parts avoid it; otherwise trim it out as a centre offset in firmware.
 
 ### 4.3 Frequency response
 
 ![Front-end response](figures/frontend_response.png)
 
-- **Band-pass, 0.75 to 15 kHz with the proposed C11.** Two first-order high-passes (716 Hz and 796 Hz) give 40 dB/decade rejection of low frequencies. At 100 Hz the front end is already about 35 dB below mid-band, before the firmware's own rejection.
+- **Band-pass, 0.75 to 15.9 kHz after the rework.** Two first-order high-passes (716 Hz and 796 Hz) give 40 dB/decade rejection of low frequencies, and the two 15.9 kHz feedback poles give 40 dB/decade above the band. The poles cost 1.9 dB at 7.8 kHz. At 100/120 Hz the front end is about 31/28 dB below its 7.8 kHz gain, before the firmware's own rejection. In absolute terms that is 85/122 mV/µA (originally 0.53/0.75 mV/µA), so strong lamp flicker now takes up real headroom (4.4).
 - **The 100 pF fault** (dashed): JLC fitted LCSC C3000861, a 100 pF part, for C4/C5 although the BOM text said 220 nF. At 7.8 kHz 100 pF is 204 kΩ, which leaves 0.15 mV/µA: 46 dB down, and the front end looks dead. Fixed by fitting 220 nF.
 
 ### 4.4 Headroom and resolution at the ADC
@@ -175,13 +192,19 @@ Think of the front end in terms of photocurrent. Voltage gain "from CHAN1_INPUT"
 | ADC full scale | 3.0 V (MCU rail, `ADC_VREF_V`), 12 bits, 0.733 mV/LSB |
 | Op-amp output rest point | VREF ≈ 1.66 V (≈ 2266 counts, not 2048, which doesn't matter because DC is rejected) |
 | Upward swing to full scale | 1.34 V peak |
-| Largest photocurrent before clipping | ≈ 44 µA peak (10 pF) / 50 µA peak (470 pF) |
-| One LSB in photocurrent | ≈ 24 nA |
-| Detection threshold | CH0 + CH1 ≥ 35 mV RMS |
+| Largest photocurrent before clipping (7.8 kHz, per channel) | **≈ 455 nA peak** after the rework (was ≈ 44 µA) |
+| One LSB in photocurrent | ≈ 0.25 nA (was ≈ 24 nA) |
+| Detection threshold | CH0 + CH1 ≥ 35 mV RMS = about 12 nA RMS of photocurrent (was about 1.15 µA) |
 
-### 4.5 Stability (estimate, not measured)
+**Clipping is now the main risk.** About 100× less photocurrent clips the ADC, so a bright or close source can saturate one or both channels. A clipped channel reads low, which pulls the position ratio towards the other side, and the firmware doesn't detect clipping yet. Lamp flicker adds to this: 1 µA of 120 Hz ripple in the photocurrent gives about 0.12 V at the ADC, and 10 µA would clip. If clipping shows up, the options are to reduce the source power, lower R20/R21 (stage-2 gain is the easy one to trim: 47 kΩ halves it, and the matching capacitor scales to keep 15.9 kHz, e.g. 220 pF), or add a clip check in firmware (any sample near 0 or 4095 in a block).
 
-Stage 1 sees the photodiode capacitance (8 × BPW34S, about 160 to 300 pF at 4.5 V bias) through C4 and only 10 Ω. With C7 = 10 pF in feedback, a rough estimate puts the loop near zero phase margin around 1 MHz. No oscillation has been seen since the C4 fix, but it's worth a fast-timebase scope check on U1 pin 1. If it rings, raise C7/C8 to 100 to 220 pF (still flat at 7.8 kHz: 2.8 kΩ ∥ 220 pF rolls off at 258 kHz), or raise R13/R14 to about 100 Ω.
+### 4.5 Stability
+
+**Oscillation observed (December 2026).** With the original feedback (2.8 kΩ ∥ 10 pF in stage 1), the front end oscillated on the board. The earlier estimate here had flagged stage 1 as marginal: it sees the photodiode capacitance (8 × BPW34S, about 160 to 300 pF at 4.5 V bias) through C4 and only 10 Ω, so with 10 pF of feedback the high-frequency noise gain was about 1 + 200/10 ≈ 21 and the loop crossed over at a few hundred kHz, where the op-amp's extra poles and the layout eat the margin.
+
+**After the rework** (100 kΩ ∥ 100 pF), the high-frequency noise gain is about 1 + 200/100 ≈ 3, and the loop gain crosses unity at about 80 to 100 kHz instead of about 400 kHz, far from the op-amp's higher-order poles. Stage 2 at ×50 has its loop crossover near 200 kHz and its own 15.9 kHz feedback pole. Both are comfortably stable on paper.
+
+The simple single-pole op-amp model in [make_figures.py](make_figures.py) doesn't reproduce the original oscillation (it shows about 70° for the old values), so treat its phase-margin figures as relative only. A fast-timebase scope check on U1/U2 outputs after the rework is still the real test.
 
 ---
 
@@ -192,19 +215,19 @@ TIMG7 triggers ADC0 and ADC1 at the same instant every L CPU cycles. With L = 10
 **Why fs/4 matters for aliasing.** Every frequency k·fs ± fs/4 folds onto fs/4. That covers 23.4, 39.1, 54.7 kHz and so on, including **every odd harmonic of the source** (3f, 5f, 7f …). Two consequences:
 
 1. **Harmonics** of a square-wave source fold exactly onto the bin. They're coherent with the fundamental, so they change the apparent gain by a fixed amount (they don't add noise), and the change cancels in the position ratio.
-2. **Wideband noise** in every alias band adds to the noise in the bin. With C11 = 10 pF the analog bandwidth is about 720 kHz, so about 46 alias bands fold in.
+2. **Wideband noise** in every alias band adds to the noise in the bin. With the original C11 = 10 pF the analog bandwidth was about 720 kHz, so about 46 alias bands folded in.
 
 ![Aliasing](figures/aliasing.png)
 
-| | C11/C12 = 10 pF (as built) | C11/C12 = 470 pF (proposed) |
-|---|---|---|
-| Stage-2 low-pass corner | 720 kHz | 15.3 kHz |
-| Loss at 7.8 kHz | — | 1.2 dB |
-| Folded white-noise power vs. in-band only | **+9.8 dB** | **+2.5 dB** |
-| 3rd harmonic folded onto the bin | −9.6 dB | −14.2 dB |
-| 5th harmonic | −14.4 dB | −22.3 dB |
+| | Original (C11 = 10 pF) | 470 pF proposal | **Rework (100 kΩ ∥ 100 pF, both stages)** |
+|---|---|---|---|
+| Low-pass poles | 720 kHz (one) | 15.3 kHz (one) | **15.9 kHz × 2** |
+| Loss at 7.8 kHz from the poles | — | 1.2 dB | 1.9 dB |
+| Folded white-noise power vs. in-band only | +9.8 dB | +2.5 dB | **+0.3 dB** |
+| 3rd harmonic folded onto the bin | −9.6 dB | −14.2 dB | −22.5 dB |
+| 5th harmonic | −14.4 dB | −22.3 dB | −35.0 dB |
 
-470 pF recovers about 7.3 dB of noise floor for 1.2 dB of signal, a net SNR gain of about 6 dB. The alternative, oversampling in firmware, would cost CPU time and power. A first-order filter can't remove the 23.4 kHz alias completely; a second pole (for example RC on R22/R32 to the ADC) would help further if needed.
+The rework gives a second-order anti-alias filter as a side effect: almost no folded noise (+0.3 dB) and much less harmonic folding, so the 470 pF change (section 10, item 2) is no longer needed.
 
 ---
 
@@ -308,7 +331,7 @@ The bias point (≈ 2266 counts) and slow ambient changes need no subtraction, b
 | Unused code | FFT + duplicate quadrature detector run at boot | Removed |
 | RAM / flash | 10.7 KB / 21.1 KB | 6.9 KB / 17.0 KB |
 
-On this board the change is worth about **17.6 dB** of signal-to-noise (13.4 dB of recovered tuning plus 4.2 dB narrower noise bandwidth). The 470 pF anti-alias change adds about 6 dB more.
+On this board the change is worth about **17.6 dB** of signal-to-noise (13.4 dB of recovered tuning plus 4.2 dB narrower noise bandwidth). The front-end rework (section 4) brings the folded noise down from +9.8 dB to +0.3 dB, worth about 9 dB more where wideband noise dominates.
 
 ---
 
@@ -366,6 +389,8 @@ Without tracking, a 1% clock error would put the tone 61 dB down, effectively lo
 
 VREF is disabled at startup so PA23 can drive the buzzer. The PA23/VREF SysConfig conflict warning is expected.
 
+**LED leakage when "off" (observed December 2026).** The blue LED glows faintly while waiting for the beam, when only the green heartbeat should show. The firmware is driving it off: a register read on the running board (GPIOA DOUT = 0x08421000, DOE = 0x08C21020) shows PA12, PA17 and PA22 as GPIO outputs driven high. The cause is the hardware arrangement. The anodes sit on +5 V but a cathode pin can only rise to the 3.0 V MCU rail, so about 2 V stays across the LED and its resistor when it should be off, and a small current flows into the pin (and through its ESD diode into the 3.0 V rail). InGaN blue (and green) LEDs give visible light at microamps, so the "off" LED glows. Measure the pin voltage and +5 V to confirm. The firmware can't fully fix this; the hardware options are in section 10, item 11. Fitting the planned 340 Ω resistors (item 3) would make the leak about 10× brighter, so do both together.
+
 ---
 
 ## 10. Known issues and next-build changes
@@ -373,15 +398,17 @@ VREF is disabled at startup so PA23 can drive the buzzer. The PA23/VREF SysConfi
 | # | Change | Reason | Status |
 |---|---|---|---|
 | 1 | C4/C5 → 220 nF (verify the LCSC number, not the description) | 100 pF fitted (C3000861) blocked all signal | Reworked on the bench board |
-| 2 | C11/C12 → 470 pF | Anti-alias filter, about 6 dB net SNR | Open |
+| 2 | ~~C11/C12 → 470 pF~~ | Anti-alias filter | Superseded by the item 8 rework (two 15.9 kHz poles, section 5) |
 | 3 | R19/R30/R31 → 340 Ω | 3.4 kΩ fitted (C17608), LEDs about 10× dim | Open |
 | 4 | R50 → 100 kΩ 0.1% ≤25 ppm (RT0805BRD07100KL), then enable the FCL | Better clock accuracy | Open (not stocked at JLC) |
 | 5 | Verify C9/C10 = 100 nF | LCSC C53084462 couldn't be checked | Open |
 | 6 | Put LCSC part numbers in the BOM next to descriptions | JLC places by part number; the C4/C5 mistake came from a mismatch | Process |
 | 7 | Migrate the project to MSPM0G3107 | Fitted part differs from the project target | Optional |
-| 8 | Scope check of stage 1 for oscillation; C7/C8 → 100 to 220 pF if needed | Section 4.5 estimate | Open |
+| 8 | Both stages, both channels: R15/R16/R20/R21 → 100 kΩ, C7/C8/C11/C12 → 100 pF | Front end oscillated; also raises gain ×97 (section 4) | **Reworked on the board, December 2026.** Next PCB: put these values in the BOM, C0G capacitors |
 | 9 | Scale `LENGTH_MM` by 1/0.926 | Ladder end points reach ±0.926 | Optional |
 | 10 | Decide the beam width (8 to 10 mm line beam) or add a diffuser / reduce the diode pitch | A 2 to 3 mm beam gives a staircase response and a −12 to −22 dB signal dip at the centre gap (section 3.1) | Open |
+| 11 | Stop the LEDs leaking when off: drive each cathode through a small N-MOSFET (e.g. 2N7002, gate from the GPIO, which makes the firmware active-high), or for a rework add a silicon diode (1N4148) in series with each cathode | +5 V anodes with 3.0 V GPIO cathodes leave about 2 V across an "off" LED (section 9) | Open |
+| 12 | Check for clipping at the working range; trim R20/R21 (with C11/C12 scaled) or add a firmware clip check if needed | The rework leaves headroom for only about 455 nA peak photocurrent (section 4.4) | Open |
 
 ## 11. Verification status
 
@@ -392,7 +419,9 @@ VREF is disabled at startup so PA23 can drive the buzzer. The PA23/VREF SysConfi
 | Front end after the C4/C5 fix | Signal confirmed on the bench by injection |
 | Detector scaling, rejection, discriminator, tracking | Simulated with a Python port of the firmware ([make_figures.py](make_figures.py)) |
 | New detector and tracking on the board | **Pending:** check LEDs/buzzer with the source, and `Retune:` lines on UART |
-| Anti-alias, R50, LED resistor changes | Not built yet |
+| Front-end rework (100 kΩ ∥ 100 pF, both stages) | Fitted on the board. Gain, filtering and stability figures are from the model; **pending:** scope check for oscillation and a CH0/CH1 reading at the working range |
+| LED drive when off | PA12/PA17/PA22 confirmed driven high by register read; blue still glows faintly (section 9) |
+| R50, LED resistor changes | Not built yet |
 
 ## 12. Regenerating the figures
 

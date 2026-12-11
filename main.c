@@ -294,10 +294,13 @@ static void Heartbeat_Update(void) {
     }
 }
 
-/* Return PA17 to GPIO and restart the heartbeat cycle from the beginning */
+/* Return PA17 to GPIO and park the heartbeat in the dark part of its cycle.
+ * After detection ends the LED stays off for (PERIOD - FADE) before the first
+ * breath, so brief detection dropouts (one block under threshold) never start
+ * a fade: during detection green is plain on/off for the deadband only. */
 static void Heartbeat_Stop(void) {
     GreenFade_End();
-    gHeartbeatCount = 0;
+    gHeartbeatCount = MS_TO_BUFFERS(HEARTBEAT_FADE_MS);
 }
 
 /* LED status based on position (mm) */

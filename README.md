@@ -40,7 +40,8 @@ Buzzer feedback: positive position chirps at ~10 Hz, negative at ~6 Hz, centred 
 
 ## Hardware notes
 
-- **Anti-alias filter:** fit 470 pF in C11/C12 (stage-2 feedback, 22.1 kΩ) for a 15 kHz corner, about 1 dB loss at 7.8 kHz. With 10 pF the analog bandwidth (~700 kHz) aliases wideband noise and source harmonics onto the detection bin.
+- **Front-end rework (December 2026):** the front end oscillated, so both stages on both channels now use 100 kΩ ∥ 100 pF feedback (R15/R16/R20/R21 = 100 kΩ, C7/C8/C11/C12 = 100 pF; originally 2.8k ∥ 10p and 22.1k ∥ 10p). Gain is 2946 mV/µA at 7.8 kHz, about 97× the original. The two 15.9 kHz poles form the anti-alias filter (this replaces the earlier 470 pF proposal). Clipping now starts at about 455 nA peak photocurrent per channel. Details in [docs/HARDWARE_DESIGN.md](docs/HARDWARE_DESIGN.md#4-analog-front-end).
+- **LED leakage:** the LED anodes are on +5 V but the GPIOs only reach 3.0 V, so an "off" LED (blue most visibly) glows faintly. The firmware drives the pins off correctly; the fix is in hardware (design doc, section 10, item 11).
 - **Coupling capacitors:** C4/C5 must be 220 nF. A 100 pF part blocks the signal completely.
 - **ADC reference** is the 3.0 V MCU rail (`ADC_VREF_V`).
 - **R50 (ROSC, PA2):** 100 kΩ 0.1% ≤25 ppm thin film (e.g. Yageo RT0805BRD07100KL) enables the SYSOSC frequency correction loop with external resistor for a more accurate internal clock. It was not fitted on the first JLC build, so the FCL is left disabled in SysConfig. Enable it only on boards that have R50; without the resistor the clock will not run correctly. Frequency tracking keeps the detector locked either way.

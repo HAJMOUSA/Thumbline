@@ -44,61 +44,95 @@ def db(x):
 # ======================================================= 1. analog front end
 R11, C4, R13 = 1e3, 220e-9, 10.0
 C_PD = 200e-12                      # 8 x BPW34S at ~4.5 V reverse bias (estimate)
-R15, C7 = 2.8e3, 10e-12
+R15, C7 = 2.8e3, 10e-12             # original stage-1 feedback
 C9, R17, R20 = 100e-9, 2.0e3, 22.1e3
 GBW = 10e6                          # AD8606
 
+# Front-end variants: stage-1 feedback (r15 || c7), stage-2 feedback (r20 || c11)
+ORIG = dict(r15=R15, c7=C7, r20=R20, c11=10e-12)                  # first JLC build
+PROP = dict(r15=R15, c7=C7, r20=R20, c11=470e-12)                 # earlier anti-alias proposal
+REWORK = dict(r15=100e3, c7=100e-12, r20=100e3, c11=100e-12)      # Dec 2026 rework (oscillation)
 
-def front_end(f, c11=10e-12, c4=C4):
+
+def front_end(f, r15=R15, c7=C7, r20=R20, c11=10e-12, c4=C4, c_pd=None):
+    c_pd = C_PD if c_pd is None else c_pd
     s = 2j * np.pi * f
-    z_shunt = 1 / (1 / R11 + s * C_PD)
+    z_shunt = 1 / (1 / R11 + s * c_pd)
     z_in1 = 1 / (s * c4) + R13
     i_frac = z_shunt / (z_shunt + z_in1)            # share of photocurrent into U1
-    zf1 = 1 / (1 / R15 + s * C7)
+    zf1 = 1 / (1 / r15 + s * c7)
     a = GBW / s
     ng1 = 1 + zf1 / (z_in1 + z_shunt)
     stage1 = -zf1 / (1 + ng1 / a)                   # V per A into the node
     zin2 = R17 + 1 / (s * C9)
-    zf2 = 1 / (1 / R20 + s * c11)
+    zf2 = 1 / (1 / r20 + s * c11)
     ng2 = 1 + zf2 / zin2
     stage2 = -(zf2 / zin2) / (1 + ng2 / a)
     return i_frac, stage1, stage2, i_frac * stage1 * stage2
 
 
+def stage1_margin(r15, c7, c_pd=None, **_):
+    """Stage-1 phase margin: loop gain a/ng1 with the photodiode C (via C4/R13) and R11 as source."""
+    c_pd = C_PD if c_pd is None else c_pd
+    ff = np.logspace(3, 8, 20000)
+    s = 2j * np.pi * ff
+    z_src = 1 / (1 / R11 + s * c_pd) + 1 / (s * C4) + R13
+    zf1 = 1 / (1 / r15 + s * c7)
+    t = (GBW / s) / (1 + zf1 / z_src)
+    i = np.argmin(np.abs(np.abs(t) - 1))
+    return ff[i], 180 + np.degrees(np.angle(t[i]))
+
+
 f = np.logspace(1, 7, 3000)
-_, _, _, h10 = front_end(f, 10e-12)
-_, _, _, h470 = front_end(f, 470e-12)
-_, _, _, hbad = front_end(f, 10e-12, c4=100e-12)
-fr, s1, s2, _ = front_end(f, 470e-12)
+_, _, _, h10 = front_end(f, **ORIG)
+_, _, _, h470 = front_end(f, **PROP)
+_, _, _, hrw = front_end(f, **REWORK)
+_, _, _, hbad = front_end(f, **ORIG, c4=100e-12)
+fr, s1, s2, _ = front_end(f, **REWORK)
 
 g = lambda h, fx: np.abs(np.interp(fx, f, np.abs(h)))
 print("== Front end")
-for name, h in [("C11=10p", h10), ("C11=470p", h470), ("C4=100pF fault", hbad)]:
-    print(f"  {name:15s} |Z| at f0 = {g(h, F0)/1e3:7.2f} kV/A = {g(h, F0)/1e3:6.2f} mV/uA")
-i_hp = 1 / (2 * np.pi * (R11 + R13) * C4)
-print(f"  input HPF corner (R11+R13, C4)  = {i_hp:.0f} Hz")
+for name, h in [("original 10p", h10), ("proposed 470p", h470), ("rework 100k/100p", hrw), ("C4=100pF fault", hbad)]:
+    print(f"  {name:17s} |Z| at f0 = {g(h, F0)/1e3:8.1f} mV/uA ({db(g(h, F0)):.1f} dBohm)")
+print(f"  rework / original at f0         = x{g(hrw, F0)/g(h10, F0):.0f} ({db(g(hrw, F0)/g(h10, F0)):.1f} dB)")
+_, s10, s20, _ = front_end(np.array([F0]), **REWORK)
+print(f"  rework stage 1 |Z| at f0        = {abs(s10[0])/1e3:.1f} kohm, stage 2 = x{abs(s20[0]):.1f}")
+print(f"  input HPF corner (R11+R13, C4)  = {1/(2*np.pi*(R11+R13)*C4):.0f} Hz")
 print(f"  stage-2 HPF corner (R17, C9)    = {1/(2*np.pi*R17*C9):.0f} Hz")
-print(f"  stage-1 feedback pole (R15, C7) = {1/(2*np.pi*R15*C7)/1e6:.2f} MHz")
-print(f"  stage-2 pole C11=10p / 470p     = {1/(2*np.pi*R20*10e-12)/1e3:.0f} kHz / {1/(2*np.pi*R20*470e-12)/1e3:.1f} kHz")
-print(f"  470p loss at f0 vs 10p          = {db(g(h470,F0)/g(h10,F0)):.2f} dB")
+print(f"  rework feedback poles           = {1/(2*np.pi*100e3*100e-12)/1e3:.1f} kHz (both stages)")
+for name, v in [("original", ORIG), ("rework", REWORK)]:
+    for cpd in (160e-12, 200e-12, 300e-12):
+        fc, pm = stage1_margin(**v, c_pd=cpd)
+        print(f"  stage-1 phase margin {name:8s} C_PD={cpd*1e12:.0f}p: {pm:5.1f} deg at {fc/1e3:.0f} kHz")
+print(f"  rework clip (1.34 V pk at ADC)  = {1.34/g(hrw, F0)*1e9:.0f} nA peak photocurrent")
+print(f"  original clip                   = {1.34/g(h10, F0)*1e6:.1f} uA peak photocurrent")
+print(f"  rework 1 LSB                    = {LSB_mV*1e-3/g(hrw, F0)*1e12:.0f} pA")
+print(f"  rework 35 mV threshold          = {35e-3/g(hrw, F0)*1e9:.1f} nA RMS (ch0+ch1)")
+_, _, _, h100 = front_end(np.array([100.0, 120.0]), **REWORK)
+_, _, _, o100 = front_end(np.array([100.0, 120.0]), **ORIG)
+print(f"  gain at 100/120 Hz              = rework {abs(h100[0])/1e3:.0f}/{abs(h100[1])/1e3:.0f}, "
+      f"original {abs(o100[0])/1e3:.2f}/{abs(o100[1])/1e3:.2f} mV/uA")
+x2 = (F0 * 2 * np.pi * 100e3 * 100e-12) ** 2
+print(f"  gain sensitivity to C per pole  = {x2/(1+x2):.3f} x dC/C")
 
 fig, ax = plt.subplots(1, 2, figsize=(11, 4))
 ax[0].semilogx(f, db(fr), color=C_ALT, label="Input split (share into U1)")
-ax[0].semilogx(f, db(s1) - db(R15), color=C_MARK, label="Stage 1 rel. 2.8 kΩ")
-ax[0].semilogx(f, db(s2), color=C_NEW, label="Stage 2 voltage gain (C11 = 470 pF)")
+ax[0].semilogx(f, db(s1) - db(100e3), color=C_MARK, label="Stage 1 rel. 100 kΩ (∥ 100 pF)")
+ax[0].semilogx(f, db(s2), color=C_NEW, label="Stage 2 voltage gain (100k/2k ∥ 100 pF)")
 ax[0].axvline(F0, color="k", ls=":", lw=1)
-ax[0].text(F0 * 1.1, -36, "7.8125 kHz", fontsize=8)
-ax[0].set(xlabel="Frequency (Hz)", ylabel="Gain (dB)", title="Per-stage response", ylim=(-40, 25))
+ax[0].text(F0 * 1.1, 36, "7.8125 kHz", fontsize=8)
+ax[0].set(xlabel="Frequency (Hz)", ylabel="Gain (dB)", title="Per-stage response (rework)", ylim=(-40, 40))
 ax[0].legend(loc="lower left", fontsize=8)
 
-ax[1].semilogx(f, db(h10 / 1e3), color=C_OLD, label="As built: C11/C12 = 10 pF")
-ax[1].semilogx(f, db(h470 / 1e3), color=C_NEW, label="Proposed: C11/C12 = 470 pF")
+ax[1].semilogx(f, db(hrw / 1e3), color=C_NEW, label="Rework: 100 kΩ ∥ 100 pF, both stages")
+ax[1].semilogx(f, db(h10 / 1e3), color=C_OLD, label="Original: 2.8k∥10p, 22.1k∥10p")
+ax[1].semilogx(f, db(h470 / 1e3), color=C_ALT, label="Earlier proposal: C11/C12 = 470 pF")
 ax[1].semilogx(f, db(hbad / 1e3), color=C_ALT, ls="--", label="Fault found: C4/C5 = 100 pF")
 ax[1].axvline(F0, color="k", ls=":", lw=1)
 ax[1].axvspan(FS / 2, 1e7, color=C_OLD, alpha=0.06)
-ax[1].text(FS / 2 * 1.15, 33, "above fs/2:\naliases", fontsize=8, color=C_OLD)
+ax[1].text(FS / 2 * 1.15, 70, "above fs/2:\naliases", fontsize=8, color=C_OLD)
 ax[1].set(xlabel="Frequency (Hz)", ylabel="Transimpedance (dB re 1 mV/µA)",
-          title="Photocurrent → ADC pin", ylim=(-40, 40))
+          title="Photocurrent → ADC pin", ylim=(-40, 80))
 ax[1].legend(loc="lower center", fontsize=8)
 fig.tight_layout()
 fig.savefig(os.path.join(OUT, "frontend_response.png"))
@@ -109,39 +143,38 @@ alias_f = np.array(sorted({k * FS + sgn * F0 for k in range(0, 400) for sgn in (
 alias_f = alias_f[alias_f < 1e7]
 
 
-def fold_penalty(c11):
-    h = np.abs(front_end(alias_f, c11)[3])
+def fold_penalty(v):
+    h = np.abs(front_end(alias_f, **v)[3])
     return 10 * np.log10(np.sum(h ** 2) / h[0] ** 2)
 
 
-pen10, pen470 = fold_penalty(10e-12), fold_penalty(470e-12)
 print("== Aliasing (white noise at the op-amp input region, folded onto f0)")
-print(f"  noise power penalty C11=10p  : +{pen10:.1f} dB")
-print(f"  noise power penalty C11=470p : +{pen470:.1f} dB")
+for name, v in [("original 10p", ORIG), ("proposed 470p", PROP), ("rework", REWORK)]:
+    print(f"  noise power penalty {name:14s}: +{fold_penalty(v):.1f} dB")
 harm = np.arange(3, 16, 2)
-hh10 = np.abs(front_end(harm * F0, 10e-12)[3]) / g(h10, F0) / harm
-hh470 = np.abs(front_end(harm * F0, 470e-12)[3]) / g(h470, F0) / harm
-for n_, a, b in zip(harm, db(hh10), db(hh470)):
-    print(f"  square-wave harmonic {n_:2d}: {a:6.1f} dB (10p)   {b:6.1f} dB (470p)  re fundamental")
+hh10 = np.abs(front_end(harm * F0, **ORIG)[3]) / g(h10, F0) / harm
+hhrw = np.abs(front_end(harm * F0, **REWORK)[3]) / g(hrw, F0) / harm
+for n_, a, b in zip(harm, db(hh10), db(hhrw)):
+    print(f"  square-wave harmonic {n_:2d}: {a:6.1f} dB (original)   {b:6.1f} dB (rework)  re fundamental")
 
 fig, ax = plt.subplots(1, 2, figsize=(11, 3.8))
 fa = np.linspace(0, 6 * FS, 4000)
-ha10 = np.abs(front_end(np.maximum(fa, 1), 10e-12)[3])
-ha470 = np.abs(front_end(np.maximum(fa, 1), 470e-12)[3])
-ax[0].plot(fa / 1e3, db(ha10 / g(h10, F0)), color=C_OLD, label="10 pF")
-ax[0].plot(fa / 1e3, db(ha470 / g(h470, F0)), color=C_NEW, label="470 pF")
+ha10 = np.abs(front_end(np.maximum(fa, 1), **ORIG)[3])
+harw = np.abs(front_end(np.maximum(fa, 1), **REWORK)[3])
+ax[0].plot(fa / 1e3, db(ha10 / g(h10, F0)), color=C_OLD, label="Original")
+ax[0].plot(fa / 1e3, db(harw / g(hrw, F0)), color=C_NEW, label="Rework (two 15.9 kHz poles)")
 for af in alias_f[alias_f < 6 * FS]:
     ax[0].axvline(af / 1e3, color=C_MARK, lw=0.8, alpha=0.6)
 for k in range(1, 7):
     ax[0].axvline(k * FS / 1e3, color="k", lw=0.5, alpha=0.3)
-ax[0].set(xlabel="Frequency (kHz)", ylabel="Gain re 7.8125 kHz (dB)", ylim=(-40, 5),
+ax[0].set(xlabel="Frequency (kHz)", ylabel="Gain re 7.8125 kHz (dB)", ylim=(-50, 5),
           title="Bands that fold onto the 7.8 kHz bin (orange)")
 ax[0].legend(loc="lower left")
 w = 0.38
-ax[1].bar(harm - w / 2, db(hh10), w, color=C_OLD, label="10 pF")
-ax[1].bar(harm + w / 2, db(hh470), w, color=C_NEW, label="470 pF")
+ax[1].bar(harm - w / 2, db(hh10), w, color=C_OLD, label="Original")
+ax[1].bar(harm + w / 2, db(hhrw), w, color=C_NEW, label="Rework")
 ax[1].set(xlabel="Harmonic of 7.8125 kHz (square-wave source)", ylabel="Level folded onto bin (dB re fund.)",
-          title="Source harmonics land exactly on the bin", xticks=harm, ylim=(-60, 0))
+          title="Source harmonics land exactly on the bin", xticks=harm, ylim=(-70, 0))
 ax[1].legend(loc="lower left")
 fig.tight_layout()
 fig.savefig(os.path.join(OUT, "aliasing.png"))
