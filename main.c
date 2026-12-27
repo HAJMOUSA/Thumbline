@@ -36,8 +36,10 @@
  * ADC Configuration Summary:
  * - ADC0 (Channel 1, PA26 = SENSOR1_CH2): Timer-triggered, DMA, FIFO mode
  * - ADC1 (Channel 3, PA18 = SENSOR1_CH1): Timer-triggered, DMA, FIFO mode
- * - TIMG7 triggers both ADCs together every SAMPLE_TIMER_NOMINAL cycles
- *   (1024 -> 31.25 kHz), putting the 7812.5 Hz source at exactly fs/4.
+ * - TIMG7 triggers both ADCs together every kModes[gMode].cycles cycles
+ *   (1024 -> 31.25 kHz for a 7812.5 Hz source, 800 -> 40 kHz for 10 kHz),
+ *   putting the source at exactly fs/4. The mode is detected at power-up
+ *   (FreqCheck_Run) and saved in flash.
  *   Frequency tracking trims the period by a few counts to follow the tone.
  *
  * Signal processing (signal_analyzer.c):
@@ -81,14 +83,42 @@
 #include "logging.h"
 #define LENGTH_MM (36.0/2.0f)  /* Physical span used to scale normalized position */
 
-/* Sampling timer period in CPU cycles: fs = CPUCLK_FREQ / period, and the
- * detector sits at fs/4. 1024 -> 31.25 kHz -> 7812.5 Hz. */
-#define SAMPLE_TIMER_NOMINAL (1024U)
+/* Source frequency modes. The sampling timer period in CPU cycles sets
+ * fs = CPUCLK_FREQ / period, and the detector sits at fs/4:
+ *   7812.5 Hz: 1024 -> 31.25 kHz (default)
+ *   10 kHz:     800 -> 40 kHz
+ * Frequency tracking trims the period within +-1.5% (internal oscillator +
+ * source tolerance). The mode is chosen once at power-up (FreqCheck_Run). */
+typedef struct {
+    uint32_t cycles;        /* nominal timer period */
+    uint32_t minCycles;     /* tracking limits */
+    uint32_t maxCycles;
+    uint32_t toneHz;        /* source frequency, for the log */
+    uint8_t  beeps;         /* power-up beeps that announce this mode */
+} FreqMode;
 
-/* Frequency tracking: trim the period to keep the tone at fs/4. One count is
- * ~7.6 Hz at 7.8 kHz; the limits allow +-1.6% (internal oscillator + source). */
-#define SAMPLE_TIMER_MIN     (1008U)
-#define SAMPLE_TIMER_MAX     (1040U)
+enum { MODE_7K8 = 0, MODE_10K = 1, MODE_COUNT };
+static const FreqMode kModes[MODE_COUNT] = {
+    { 1024U, 1008U, 1040U,  7812U, 1U },
+    {  800U,  788U,  812U, 10000U, 2U },
+};
+static uint8_t gMode = MODE_7K8;
+
+/* Power-up frequency check: run each mode for FREQ_CHECK_BLOCKS blocks; a mode
+ * is "present" when every block has a clean tone (coherence) above the
+ * detection level in the wide discriminator band, which covers the clock
+ * tolerance. The winner must also beat the other mode by FREQ_CHECK_RATIO
+ * (10 dB): a strong tone leaks about -21 dB into the other mode's band. */
+#define FREQ_CHECK_BLOCKS    (2U)
+#define FREQ_CHECK_MIN_mV    (35.0f)  /* same level as normal detection */
+#define FREQ_CHECK_COHERENCE (0.7f)
+#define FREQ_CHECK_RATIO     (3.16f)  /* 10 dB */
+
+/* Saved mode: last 1 KB flash sector (exists on G3105 and G3107). Erased only
+ * when the mode changes. Reflashing the firmware erases it (back to 7.8 kHz). */
+#define SETTINGS_ADDR        (0x00007C00U)
+#define SETTINGS_MAGIC       (0x46524551U)   /* "FREQ" */
+
 #define TRACK_MIN_COHERENCE  (0.7f)   /* only follow a clean tone */
 #define TRACK_MIN_mV         (5.0f)   /* ch0+ch1 RMS in the discriminator band */
 #define TRACK_DEADBAND_STEPS (0.6f)   /* ignore errors under 0.6 count */
@@ -99,10 +129,12 @@
 #define RMS_THRESHOLD_mV     (35)
 #define AVG_WINDOW_BLOCKS    (3U)     /* x 65.5 ms blocks -> ~200 ms response */
 
-/* One DMA chunk = SAMPLE_TIMER_NOMINAL * SA_CHUNK CPU cycles (~16.4 ms) */
-#define BUFFER_CYCLES     ((uint64_t)SAMPLE_TIMER_NOMINAL * SA_CHUNK)
-#define MS_TO_BUFFERS(ms) ((uint32_t)((((uint64_t)(ms) * CPUCLK_FREQ / 1000U) + \
-                                       (BUFFER_CYCLES / 2U)) / BUFFER_CYCLES))
+/* One DMA chunk = period * SA_CHUNK CPU cycles (16.4 ms at 7.8 kHz, 12.8 ms
+ * at 10 kHz). Timing done in chunks follows the active mode. */
+static uint32_t MS_TO_BUFFERS(uint32_t ms) {
+    uint64_t bufferCycles = (uint64_t)kModes[gMode].cycles * SA_CHUNK;
+    return (uint32_t)((((uint64_t)ms * CPUCLK_FREQ / 1000U) + (bufferCycles / 2U)) / bufferCycles);
+}
 
 /* Idle heartbeat: green LED breathes (fade in + fade out) once per period.
  * At 100% peak the average is ~0.7 mA with R31 = 340R (~70 uA with 3.4k);
@@ -123,13 +155,14 @@ static uint16_t gADC1Buf[2][SA_CHUNK];
 static volatile uint8_t  gADC0Fill = 0, gADC1Fill = 0;
 static volatile uint32_t gADC0Chunks = 0, gADC1Chunks = 0;  /* completed chunks */
 
-static uint32_t gSampleCycles = SAMPLE_TIMER_NOMINAL;
+static uint32_t gSampleCycles = 1024U;   /* current period; set by SelectMode */
 
 /* Chirp control parameters */
 static bool gChirpEnabled = true;
 static float gChirpDeadband = 1.0f;             /* Deadband in mm */
-static const float gChunkRate_Hz =              /* main-loop ticks per second (~61) */
-    (float)CPUCLK_FREQ / ((float)SAMPLE_TIMER_NOMINAL * (float)SA_CHUNK);
+static float ChunkRate_Hz(void) {               /* main-loop ticks per second (~61 / ~78) */
+    return (float)CPUCLK_FREQ / ((float)kModes[gMode].cycles * (float)SA_CHUNK);
+}
 static uint32_t gChirpToggleInterval = 0;       /* chunks per toggle */
 static uint32_t gChirpToggleCount = 0;
 static bool gPWMOn = false;
@@ -359,7 +392,7 @@ static void Chirp_SetMode(float position_mm, bool active) {
         return;
     }
     /* Chunks per toggle (half-period): 10 Hz -> 3 (10.2 Hz), 6 Hz -> 5 (6.1 Hz) */
-    uint32_t interval = (uint32_t)((gChunkRate_Hz / (targetChirpHz * 2.0f)) + 0.5f);
+    uint32_t interval = (uint32_t)((ChunkRate_Hz() / (targetChirpHz * 2.0f)) + 0.5f);
     gChirpToggleInterval = (interval == 0U) ? 1U : interval;
 }
 
@@ -399,8 +432,8 @@ static bool Tracking_Update(const SignalResult *r) {
     if (delta < -TRACK_MAX_STEP) delta = -TRACK_MAX_STEP;
 
     int32_t next = (int32_t)gSampleCycles - delta;   /* tone high -> shorter period */
-    if (next < (int32_t)SAMPLE_TIMER_MIN) next = (int32_t)SAMPLE_TIMER_MIN;
-    if (next > (int32_t)SAMPLE_TIMER_MAX) next = (int32_t)SAMPLE_TIMER_MAX;
+    if (next < (int32_t)kModes[gMode].minCycles) next = (int32_t)kModes[gMode].minCycles;
+    if (next > (int32_t)kModes[gMode].maxCycles) next = (int32_t)kModes[gMode].maxCycles;
     if ((uint32_t)next == gSampleCycles) {
         return false;
     }
@@ -506,6 +539,169 @@ static bool ReportBlock(const SignalResult *r, RunningAverage *avgCh0, RunningAv
     LOG_PutString("\r\n");
     return active;
 }
+
+/* ---- Saved frequency mode (flash) ----
+ * Reserves the settings sector so the linker never places code there. The
+ * image carries it as all-ones (blank). Record = { magic, mode | ~mode << 16 }
+ * in one 64-bit flash word. */
+__attribute__((location(SETTINGS_ADDR), used, retain))
+const uint32_t kSettingsSector[256] = { [0 ... 255] = 0xFFFFFFFFU };
+
+static bool Settings_Load(uint8_t *mode) {
+    const volatile uint32_t *rec = (const volatile uint32_t *)SETTINGS_ADDR;
+    uint32_t w0 = rec[0];
+    uint32_t w1 = rec[1];
+    uint32_t m = w1 & 0xFFFFU;
+    if (w0 != SETTINGS_MAGIC || m != ((~w1 >> 16) & 0xFFFFU) || m >= MODE_COUNT) {
+        return false;
+    }
+    *mode = (uint8_t)m;
+    return true;
+}
+
+static bool Settings_Save(uint8_t mode) {
+    uint32_t rec[2] = { SETTINGS_MAGIC, (uint32_t)mode | ((~(uint32_t)mode & 0xFFFFU) << 16) };
+
+    DL_FlashCTL_executeClearStatus(FLASHCTL);
+    DL_FlashCTL_unprotectSector(FLASHCTL, SETTINGS_ADDR, DL_FLASHCTL_REGION_SELECT_MAIN);
+    if (DL_FlashCTL_eraseMemoryFromRAM(FLASHCTL, SETTINGS_ADDR,
+            DL_FLASHCTL_COMMAND_SIZE_SECTOR) != DL_FLASHCTL_COMMAND_STATUS_PASSED) {
+        return false;
+    }
+    DL_FlashCTL_executeClearStatus(FLASHCTL);
+    DL_FlashCTL_unprotectSector(FLASHCTL, SETTINGS_ADDR, DL_FLASHCTL_REGION_SELECT_MAIN);
+    if (DL_FlashCTL_programMemoryFromRAM64WithECCGenerated(FLASHCTL, SETTINGS_ADDR,
+            rec) != DL_FLASHCTL_COMMAND_STATUS_PASSED) {
+        return false;
+    }
+    uint8_t check;
+    return Settings_Load(&check) && (check == mode);
+}
+
+/* ---- Chunk stream ----
+ * The DMA ISRs count finished chunks; the main loop consumes them in order. */
+static uint32_t gProcessed = 0;
+static uint32_t gSkipChunks = 0;
+
+/* Drop the partial block and the chunk in flight (it may straddle a rate
+ * change or a stall) and continue from the next complete chunk. */
+static void Sampling_Resync(void) {
+    uint32_t c0 = gADC0Chunks, c1 = gADC1Chunks;
+    gProcessed = (c0 < c1) ? c0 : c1;
+    gSkipChunks = 1U;
+    SignalAnalyzer_Restart();
+}
+
+/* Wait for the next chunk pair. Returns false if it has to be skipped. */
+static bool Sampling_NextChunk(const uint16_t **ch0, const uint16_t **ch1) {
+    while (gADC0Chunks == gProcessed || gADC1Chunks == gProcessed) {
+        __WFE();
+    }
+    uint32_t c0 = gADC0Chunks;
+    uint32_t c1 = gADC1Chunks;
+    if (c0 != gProcessed + 1U || c1 != gProcessed + 1U) {
+        /* Fell behind and a buffer was overwritten: resync, drop the block */
+        gProcessed = (c0 < c1) ? c0 : c1;
+        SignalAnalyzer_Restart();
+        return false;
+    }
+    gProcessed++;
+    if (gSkipChunks > 0U) {
+        gSkipChunks--;
+        return false;
+    }
+    /* The finished buffer is the one DMA is not filling */
+    *ch0 = gADC0Buf[gADC0Fill ^ 1U];
+    *ch1 = gADC1Buf[gADC1Fill ^ 1U];
+    return true;
+}
+
+/* Switch the sample rate to a mode's nominal period (tracking restarts there) */
+static void SelectMode(uint8_t mode) {
+    gMode = mode;
+    gSampleCycles = kModes[mode].cycles;
+    SetTimerClockCycles(gSampleCycles);
+    Sampling_Resync();
+}
+
+/* Run one mode for FREQ_CHECK_BLOCKS blocks. Returns the weakest block's
+ * wide-band level; *present is true when every block passed. */
+static float FreqCheck_Measure(uint8_t mode, bool *present) {
+    SignalResult r;
+    uint32_t blocks = 0;
+    float level = 1.0e9f;
+    bool ok = true;
+
+    SelectMode(mode);
+    while (blocks < FREQ_CHECK_BLOCKS) {
+        const uint16_t *ch0, *ch1;
+        if (!Sampling_NextChunk(&ch0, &ch1)) {
+            continue;
+        }
+        if (SignalAnalyzer_ProcessChunk(ch0, ch1, SampleRate_Hz(), &r)) {
+            blocks++;
+            if (r.wideRms_mV < level) {
+                level = r.wideRms_mV;
+            }
+            if (r.wideRms_mV < FREQ_CHECK_MIN_mV || r.coherence < FREQ_CHECK_COHERENCE) {
+                ok = false;
+            }
+        }
+    }
+    *present = ok;
+    return level;
+}
+
+/* Power-up check (buzzer silent). 10 kHz if it is clearly present; 7.8 kHz if
+ * that is clearly present; otherwise (no beam or unclear) the saved mode,
+ * which defaults to 7.8 kHz. Saves only when the mode changes. Takes about
+ * 0.25 s. Leaves the chosen mode selected. */
+static void FreqCheck_Run(void) {
+    uint8_t saved = MODE_7K8;
+    bool haveSaved = Settings_Load(&saved);
+
+    bool p10, p78;
+    float l10 = FreqCheck_Measure(MODE_10K, &p10);
+    float l78 = FreqCheck_Measure(MODE_7K8, &p78);
+
+    uint8_t chosen = saved;
+    const char *why = haveSaved ? "kept saved" : "default";
+    if (p10 && l10 >= FREQ_CHECK_RATIO * l78) {
+        chosen = MODE_10K;
+        why = "detected";
+    } else if (p78 && l78 >= FREQ_CHECK_RATIO * l10) {
+        chosen = MODE_7K8;
+        why = "detected";
+    }
+
+    LOG_PutString("Freq check: 10k=");
+    LOG_PrintFloat(l10, 1);
+    LOG_PutString(p10 ? "mV ok, 7.8k=" : "mV no, 7.8k=");
+    LOG_PrintFloat(l78, 1);
+    LOG_PutString(p78 ? "mV ok -> " : "mV no -> ");
+    LOG_PrintNumber(kModes[chosen].toneHz);
+    LOG_PutString("Hz (");
+    LOG_PutString(why);
+    /* Blank flash already means 7.8 kHz, so only write a real change */
+    bool needSave = haveSaved ? (chosen != saved) : (chosen != MODE_7K8);
+    if (needSave) {
+        LOG_PutString(Settings_Save(chosen) ? ", saved" : ", SAVE FAILED");
+    }
+    LOG_PutString(")\r\n");
+
+    SelectMode(chosen);
+}
+
+/* Announce the active mode: 1 beep = 7.8 kHz, 2 beeps = 10 kHz */
+static void BeepMode(void) {
+    for (uint8_t i = 0; i < kModes[gMode].beeps; i++) {
+        StartPWM();
+        delay_cycles(CPUCLK_FREQ / 1000U * 80U);    /* 80 ms on */
+        StopPWM();
+        delay_cycles(CPUCLK_FREQ / 1000U * 120U);   /* 120 ms gap */
+    }
+}
+
 int main(void) {
 
   SYSCFG_DL_init();     /* Also drives PA27 high: MCU 3.0 V + 5 V boost on */
@@ -517,7 +713,7 @@ int main(void) {
   RunStartupLEDCycle();  /* One quick active-low LED sweep (~0.3 s) before continuing */
   LOG_Init();
   LOG_PrintStartup();
-  SetTimerClockCycles(gSampleCycles);  /* 31.25 kHz fs -> 7812.5 Hz detector */
+  SetTimerClockCycles(gSampleCycles);  /* 7.8 kHz mode until the check decides */
 
   /* Build the Hann table before sampling starts */
   SignalAnalyzer_Init();
@@ -535,32 +731,23 @@ int main(void) {
   DL_ADC12_startConversion(ADC12_1_INST);
   DL_TimerG_startCounter(TIMER_0_INST);
 
-  StartPWM();   /* short boot beep; the first block result sets the chirp */
+  /* Pick 7.8 or 10 kHz with the buzzer silent, then announce it
+   * (1 beep = 7.8 kHz, 2 beeps = 10 kHz). Sampling keeps running. */
+  FreqCheck_Run();
+  BeepMode();
+  Sampling_Resync();    /* the beeps blocked the loop: start clean */
 
-  uint32_t processed = 0;
   bool positionActive = false;
   SignalResult result;
 
   while (1) {
-      /* Wait until both channels have a new chunk */
-      while (gADC0Chunks == processed || gADC1Chunks == processed) {
-          __WFE();
-      }
-      uint32_t c0 = gADC0Chunks;
-      uint32_t c1 = gADC1Chunks;
-      if (c0 != processed + 1U || c1 != processed + 1U) {
-          /* Fell behind and a buffer was overwritten: resync, drop the block */
-          processed = (c0 < c1) ? c0 : c1;
-          SignalAnalyzer_Restart();
+      const uint16_t *ch0, *ch1;
+      if (!Sampling_NextChunk(&ch0, &ch1)) {
           continue;
       }
-      processed++;
 
       Chirp_Tick();
 
-      /* The finished buffer is the one DMA is not filling */
-      const uint16_t *ch0 = gADC0Buf[gADC0Fill ^ 1U];
-      const uint16_t *ch1 = gADC1Buf[gADC1Fill ^ 1U];
       if (SignalAnalyzer_ProcessChunk(ch0, ch1, SampleRate_Hz(), &result)) {
           positionActive = ReportBlock(&result, &avgCh0, &avgCh1);
           if (Tracking_Update(&result)) {
