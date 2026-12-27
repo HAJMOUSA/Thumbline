@@ -1,15 +1,24 @@
 # ThumbLine / ThumpLine Firmware
 
-Firmware for the ThumbLine sensor board (MSPM0G310x, VSSOP-20). Eight photodiodes on a resistor ladder feed two transimpedance channels; the firmware measures the 7812.5 Hz modulated light on each channel, computes the spot position from the channel ratio, and gives LED and buzzer feedback.
+Firmware for the ThumbLine sensor board (MSPM0G310x, VSSOP-20). Eight photodiodes on a resistor ladder feed two transimpedance channels; the firmware measures the modulated light (7812.5 Hz or 10 kHz, chosen at power-up) on each channel, computes the spot position from the channel ratio, and gives LED and buzzer feedback.
 
 ## Signal processing
 
-- **Sampling:** TIMG7 triggers ADC0 and ADC1 together every `SAMPLE_TIMER_NOMINAL` = 1024 CPU cycles (31.25 kHz), so the source sits at exactly fs/4.
+- **Sampling:** TIMG7 triggers ADC0 and ADC1 together every 1024 CPU cycles (31.25 kHz) for a 7812.5 Hz source, or 800 cycles (40 kHz) for 10 kHz, so the source sits at exactly fs/4 (`kModes` in `main.c`).
 - **Capture:** gapless ping-pong DMA, 512-sample chunks per channel. The DMA-done ISR re-arms the other buffer immediately; the ADC FIFO covers the latency.
 - **Detection** (`signal_analyzer.c`): Hann-windowed I/Q detection at fs/4 over 2048-sample blocks (65.5 ms). At fs/4 the reference is 1, -j, -1, +j, so mixing needs no multiplies. Noise bandwidth 23 Hz, first sidelobe -31.5 dB; worst-case rejection -31.5 dB beyond 30 Hz, -48.5 dB beyond 60 Hz, -59 dB beyond 100 Hz. DC is rejected exactly.
 - **Smoothing:** 3-block running average on each channel's RMS (~200 ms response).
-- **Frequency tracking:** a phase discriminator on 64-sample sub-blocks (range +-244 Hz) measures the tone's offset from fs/4. When the signal is a clean tone (coherence >= 0.7, >= 5 mV), the timer period is trimmed (one count is about 7.6 Hz, limits 1008..1040) so the tone stays centred despite the internal oscillator's tolerance. Each retune is logged.
+- **Frequency tracking:** a phase discriminator on 64-sample sub-blocks (range +-244 Hz) measures the tone's offset from fs/4. When the signal is a clean tone (coherence >= 0.7, >= 5 mV), the timer period is trimmed (one count is about 7.6 Hz at 7.8 kHz; limits ±1.5%: 1008..1040, or 788..812 at 10 kHz) so the tone stays centred despite the internal oscillator's tolerance. Each retune is logged.
 - **Position:** (CH0 - CH1) / (CH0 + CH1) x `LENGTH_MM`, active when CH0 + CH1 >= `RMS_THRESHOLD_mV` (35 mV RMS).
+
+## Source frequency (7812.5 Hz or 10 kHz)
+
+- **Power-up check** (buzzer silent, about 0.25 s): the firmware samples two blocks in each mode and measures the tone in the wide discriminator band, which covers the ±1.5% clock tolerance. A mode counts as present when every block has a clean tone (coherence ≥ 0.7) of at least 35 mV.
+- **Decision:** 10 kHz if present and 10 dB stronger than 7.8 kHz; 7.8 kHz if present and 10 dB stronger than 10 kHz; otherwise (no beam, or unclear) the saved mode. A blank or invalid record means 7812.5 Hz.
+- **Saving:** the mode is stored in the last flash sector (0x7C00) and written only when it changes. Reflashing the firmware erases it, back to 7812.5 Hz.
+- **Announce:** after the check, 1 beep = 7812.5 Hz, 2 beeps = 10 kHz. The UART log shows `Freq check: 10k=…mV ok/no, 7.8k=…mV ok/no -> <Hz> (detected|kept saved|default[, saved])`.
+- **To switch transmitter:** switch the receiver on while it is in the new transmitter's beam.
+- Harmonics of either tone, even when the amplifiers saturate at close range, never fold onto the other frequency at these sample rates, so a clipped signal can't be mistaken for the other mode.
 
 ## Pin map
 
@@ -30,7 +39,8 @@ VREF is disabled at startup so PA23 can drive the buzzer.
 
 | Name | Default | Meaning |
 |---|---|---|
-| `SAMPLE_TIMER_NOMINAL` | 1024 | Sample period in CPU cycles; detector = 8 MHz / period |
+| `kModes` | 1024 / 800 | Sample period in CPU cycles per mode; detector = 8 MHz / period (7812.5 Hz / 10 kHz) |
+| `FREQ_CHECK_MIN_mV` / `FREQ_CHECK_RATIO` | 35 mV / 10 dB | Power-up check: level for "present", and margin over the other mode |
 | `RMS_THRESHOLD_mV` | 35 | CH0 + CH1 RMS needed to report a position |
 | `AVG_WINDOW_BLOCKS` | 3 | Running-average length in 65.5 ms blocks |
 | `gChirpDeadband` | 1.0 mm | Centre band: constant tone and green LED |
