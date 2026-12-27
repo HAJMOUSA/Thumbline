@@ -129,12 +129,19 @@ extern "C" {
 #define ADC12_0_ADCMEM_0                                      DL_ADC12_MEM_IDX_0
 #define ADC12_0_ADCMEM_0_REF                     DL_ADC12_REFERENCE_VOLTAGE_VDDA
 #define ADC12_0_ADCMEM_0_REF_VOLTAGE_V                                       3.3
+#define ADC12_0_ADCMEM_1                                      DL_ADC12_MEM_IDX_1
+#define ADC12_0_ADCMEM_1_REF                     DL_ADC12_REFERENCE_VOLTAGE_VDDA
+#define ADC12_0_ADCMEM_1_REF_VOLTAGE_V                                       3.3
 #define ADC12_0_INST_PUB_CH                                                  (2)
 #define ADC12_0_INST_SUB_CH                                                 (15)
 #define GPIO_ADC12_0_C1_PORT                                               GPIOA
 #define GPIO_ADC12_0_C1_PIN                                       DL_GPIO_PIN_26
 #define GPIO_ADC12_0_IOMUX_C1                                    (IOMUX_PINCM59)
 #define GPIO_ADC12_0_IOMUX_C1_FUNC                (IOMUX_PINCM59_PF_UNCONNECTED)
+#define GPIO_ADC12_0_C3_PORT                                               GPIOA
+#define GPIO_ADC12_0_C3_PIN                                       DL_GPIO_PIN_24
+#define GPIO_ADC12_0_IOMUX_C3                                    (IOMUX_PINCM54)
+#define GPIO_ADC12_0_IOMUX_C3_FUNC                (IOMUX_PINCM54_PF_UNCONNECTED)
 
 /* Defines for ADC12_1 */
 #define ADC12_1_INST                                                        ADC1
@@ -143,12 +150,19 @@ extern "C" {
 #define ADC12_1_ADCMEM_0                                      DL_ADC12_MEM_IDX_0
 #define ADC12_1_ADCMEM_0_REF                     DL_ADC12_REFERENCE_VOLTAGE_VDDA
 #define ADC12_1_ADCMEM_0_REF_VOLTAGE_V                                       3.3
+#define ADC12_1_ADCMEM_1                                      DL_ADC12_MEM_IDX_1
+#define ADC12_1_ADCMEM_1_REF                     DL_ADC12_REFERENCE_VOLTAGE_VDDA
+#define ADC12_1_ADCMEM_1_REF_VOLTAGE_V                                       3.3
 #define ADC12_1_INST_PUB_CH                                                  (3)
 #define ADC12_1_INST_SUB_CH                                                 (15)
 #define GPIO_ADC12_1_C3_PORT                                               GPIOA
 #define GPIO_ADC12_1_C3_PIN                                       DL_GPIO_PIN_18
 #define GPIO_ADC12_1_IOMUX_C3                                    (IOMUX_PINCM40)
 #define GPIO_ADC12_1_IOMUX_C3_FUNC                (IOMUX_PINCM40_PF_UNCONNECTED)
+#define GPIO_ADC12_1_C8_PORT                                               GPIOA
+#define GPIO_ADC12_1_C8_PIN                                       DL_GPIO_PIN_22
+#define GPIO_ADC12_1_IOMUX_C8                                    (IOMUX_PINCM47)
+#define GPIO_ADC12_1_IOMUX_C8_FUNC                (IOMUX_PINCM47_PF_UNCONNECTED)
 
 
 /* Defines for VREF */
@@ -183,9 +197,9 @@ extern "C" {
 /* Defines for GREEN: GPIOA.17 with pinCMx 39 on package pin 14 */
 #define GPIO_LED1_GREEN_PIN                                     (DL_GPIO_PIN_17)
 #define GPIO_LED1_GREEN_IOMUX                                    (IOMUX_PINCM39)
-/* Defines for RED: GPIOA.22 with pinCMx 47 on package pin 18 */
-#define GPIO_LED1_RED_PIN                                       (DL_GPIO_PIN_22)
-#define GPIO_LED1_RED_IOMUX                                      (IOMUX_PINCM47)
+/* Defines for RED: GPIOA.6 with pinCMx 11 on package pin 9 */
+#define GPIO_LED1_RED_PIN                                        (DL_GPIO_PIN_6)
+#define GPIO_LED1_RED_IOMUX                                      (IOMUX_PINCM11)
 
 
 /* clang-format on */
