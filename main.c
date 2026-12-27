@@ -34,8 +34,15 @@
  * ThumpLine ADC Configuration - Working Implementation
  * 
  * ADC Configuration Summary:
- * - ADC0 (Channel 1, PA26 = SENSOR1_CH2): Timer-triggered, DMA, FIFO mode
- * - ADC1 (Channel 3, PA18 = SENSOR1_CH1): Timer-triggered, DMA, FIFO mode
+ * - ADC0: sequence MEM0 = ch1 (PA26, SENSOR1_CH2 stage 2, high gain),
+ *         MEM1 = ch3 (PA24, channel-2 stage-1 tap, low gain)
+ * - ADC1: sequence MEM0 = ch3 (PA18, SENSOR1_CH1 stage 2, high gain),
+ *         MEM1 = ch8 (PA22, channel-1 stage-1 tap, low gain)
+ * - Both: timer-triggered (one sequence per trigger), DMA, FIFO mode; each
+ *   32-bit FIFO word holds one (high, low) pair.
+ * - Per block the firmware uses stage 2 unless it clips, then both channels
+ *   switch to stage 1 scaled by the measured stage-2/stage-1 gain ratio
+ *   (see SelectPath). Position always uses one path for both channels.
  * - TIMG7 triggers both ADCs together every SAMPLE_TIMER_NOMINAL cycles
  *   (1024 -> 31.25 kHz), putting the 7812.5 Hz source at exactly fs/4.
  *   Frequency tracking trims the period by a few counts to follow the tone.
@@ -48,7 +55,7 @@
  * LED Debug Indicators:
  * - BLUE LED (PA12):  Timer sampling events (hardware toggle via events)
  * - GREEN LED (PA17): Centered position; idle heartbeat fade via TIMA1 PWM
- * - RED LED (PA22):   Positive position indicator
+ * - RED LED (PA6):    Positive position indicator (moved from PA22, now an ADC input)
  *
  * Power control:
  * - PA27 (GPIO_PWR_EN): drives IC2 VSET (high = MCU rail 3.0 V) and IC3 EN
@@ -63,7 +70,7 @@
  *
  * DMA Configuration:
  * - DMA Channel 0: ADC0 -> gADC0Buf[2] (ping-pong), Channel 1: ADC1 -> gADC1Buf[2]
- * - Transfer Size: 256 words (512 samples, two 12-bit samples per FIFO word)
+ * - Transfer Size: SA_CHUNK words = 512 (high, low) sample pairs per chunk
  * - The DMA-done ISR re-arms the other buffer at once; the ADC FIFO (12
  *   samples, ~380 us) covers the ISR latency, so no samples are lost.
  *
@@ -99,6 +106,18 @@
 #define RMS_THRESHOLD_mV     (35)
 #define AVG_WINDOW_BLOCKS    (3U)     /* x 65.5 ms blocks -> ~200 ms response */
 
+/* Dual-gain path selection. Levels are in stage-2-equivalent mV RMS, so the
+ * threshold and position maths are the same on either path. */
+#define CLIP_MARGIN_COUNTS   (40U)    /* a sample this close to 0 or 4095 = clipped */
+#define GAIN_RATIO_NOMINAL   (40.7f)  /* stage-2 gain at 7.8 kHz (model, 100k||100p) */
+#define GAIN_RATIO_MIN       (20.0f)  /* accept measured ratios in this range only */
+#define GAIN_RATIO_MAX       (80.0f)
+#define CAL_LO_MIN_mV        (2.0f)   /* stage-1 level needed to measure the ratio */
+#define CAL_HI_MAX_mV        (600.0f) /* stage-2 level well below clipping */
+#define CAL_SMOOTHING        (8.0f)   /* ratio IIR: 1/8 of each new measurement */
+#define HI_RETURN_mV         (450.0f) /* predicted stage-2 RMS to go back to stage 2 */
+#define HI_RETURN_BLOCKS     (3U)     /* ... held for this many blocks */
+
 /* One DMA chunk = SAMPLE_TIMER_NOMINAL * SA_CHUNK CPU cycles (~16.4 ms) */
 #define BUFFER_CYCLES     ((uint64_t)SAMPLE_TIMER_NOMINAL * SA_CHUNK)
 #define MS_TO_BUFFERS(ms) ((uint32_t)((((uint64_t)(ms) * CPUCLK_FREQ / 1000U) + \
@@ -117,9 +136,10 @@
 #define LED_PWM_PERIOD      (1000U)
 
 /* Ping-pong DMA buffers: DMA fills gADCxBuf[gADCxFill] while the main loop
- * processes the other one. Two 12-bit samples per 32-bit FIFO word. */
-static uint16_t gADC0Buf[2][SA_CHUNK];
-static uint16_t gADC1Buf[2][SA_CHUNK];
+ * processes the other one. One (high, low) pair per 32-bit FIFO word, so
+ * 2 * SA_CHUNK uint16 per buffer. Word-aligned for the 32-bit DMA writes. */
+static uint16_t gADC0Buf[2][2U * SA_CHUNK] __attribute__((aligned(4)));
+static uint16_t gADC1Buf[2][2U * SA_CHUNK] __attribute__((aligned(4)));
 static volatile uint8_t  gADC0Fill = 0, gADC1Fill = 0;
 static volatile uint32_t gADC0Chunks = 0, gADC1Chunks = 0;  /* completed chunks */
 
@@ -452,54 +472,131 @@ static void RunStartupLEDCycle(void) {
     DL_GPIO_setPins(GPIO_LED1_PORT, GPIO_LED1_GREEN_PIN | GPIO_LED1_RED_PIN);
 }
 
-/* Point a DMA channel at the next ping-pong buffer (SA_CHUNK samples) */
+/* Point a DMA channel at the next ping-pong buffer (SA_CHUNK sample pairs) */
 static void ArmDMA0(uint16_t *dest) {
     DL_DMA_setSrcAddr(DMA, DMA_CH0_CHAN_ID, (uint32_t)DL_ADC12_getFIFOAddress(ADC12_0_INST));
     DL_DMA_setDestAddr(DMA, DMA_CH0_CHAN_ID, (uint32_t)dest);
-    DL_DMA_setTransferSize(DMA, DMA_CH0_CHAN_ID, SA_CHUNK / 2U);
+    DL_DMA_setTransferSize(DMA, DMA_CH0_CHAN_ID, SA_CHUNK);   /* words = sample pairs */
     DL_DMA_enableChannel(DMA, DMA_CH0_CHAN_ID);
 }
 
 static void ArmDMA1(uint16_t *dest) {
     DL_DMA_setSrcAddr(DMA, DMA_CH1_CHAN_ID, (uint32_t)DL_ADC12_getFIFOAddress(ADC12_1_INST));
     DL_DMA_setDestAddr(DMA, DMA_CH1_CHAN_ID, (uint32_t)dest);
-    DL_DMA_setTransferSize(DMA, DMA_CH1_CHAN_ID, SA_CHUNK / 2U);
+    DL_DMA_setTransferSize(DMA, DMA_CH1_CHAN_ID, SA_CHUNK);   /* words = sample pairs */
     DL_DMA_enableChannel(DMA, DMA_CH1_CHAN_ID);
 }
 
-/* Once per block: average, log, and drive LEDs/chirp from the result.
- * Returns true while a position signal is present. */
+/* ---- Dual-gain path selection ----
+ * Stage 2 (high gain) is used unless any of its samples clipped in the block.
+ * Then both channels switch to the stage-1 tap, scaled by gGainRatio so the
+ * levels stay in stage-2-equivalent mV. Back to stage 2 only once the
+ * predicted stage-2 level has stayed under HI_RETURN_mV for HI_RETURN_BLOCKS.
+ * Both channels always use the same path: position is a ratio of the two. */
+static float   gGainRatio[2] = { GAIN_RATIO_NOMINAL, GAIN_RATIO_NOMINAL };
+static bool    gUseLow = false;
+static uint8_t gHiOkBlocks = 0;
+
+static bool IsClipped(const SignalResult *r, uint32_t s) {
+    return (r->minRaw[s] <= CLIP_MARGIN_COUNTS) ||
+           (r->maxRaw[s] >= (4095U - CLIP_MARGIN_COUNTS));
+}
+
+/* Measure stage-2/stage-1 ratio per channel where both paths are valid */
+static void CalibrateGainRatio(const SignalResult *r, bool hiClip, bool loClip) {
+    if (hiClip || loClip) {
+        return;
+    }
+    for (uint32_t ch = 0; ch < 2U; ch++) {
+        float hi = r->rms_mV[SA_HI0 + ch];
+        float lo = r->rms_mV[SA_LO0 + ch];
+        if (lo < CAL_LO_MIN_mV || hi > CAL_HI_MAX_mV) {
+            continue;
+        }
+        float ratio = hi / lo;
+        if (ratio >= GAIN_RATIO_MIN && ratio <= GAIN_RATIO_MAX) {
+            gGainRatio[ch] += (ratio - gGainRatio[ch]) / CAL_SMOOTHING;
+        }
+    }
+}
+
+static void SelectPath(const SignalResult *r, bool hiClip) {
+    if (hiClip) {
+        gUseLow = true;
+        gHiOkBlocks = 0;
+        return;
+    }
+    if (!gUseLow) {
+        return;
+    }
+    float pred0 = r->rms_mV[SA_LO0] * gGainRatio[0];
+    float pred1 = r->rms_mV[SA_LO1] * gGainRatio[1];
+    float pred = (pred0 > pred1) ? pred0 : pred1;
+    if (pred < HI_RETURN_mV) {
+        if (++gHiOkBlocks >= HI_RETURN_BLOCKS) {
+            gUseLow = false;
+            gHiOkBlocks = 0;
+        }
+    } else {
+        gHiOkBlocks = 0;
+    }
+}
+
+/* Once per block: pick the gain path, average, log, and drive LEDs/chirp.
+ * Returns true while a position signal is present.
+ * Log line: P=<HI|LO> S2=<hi0>/<hi1> S1=<lo0>/<lo1> K=<k0>/<k1> AVG=<a0>/<a1>
+ *           [CLIP2] [CLIP1] then POS=<mm> or "below". S2/S1 are raw tone RMS
+ *           at the ADC pins (mV); AVG is stage-2-equivalent mV. */
 static bool ReportBlock(const SignalResult *r, RunningAverage *avgCh0, RunningAverage *avgCh1) {
-    int16_t avg_mV0 = RunningAverage_AddSample(avgCh0, (int16_t)(r->rms_mV[0] + 0.5f));
-    int16_t avg_mV1 = RunningAverage_AddSample(avgCh1, (int16_t)(r->rms_mV[1] + 0.5f));
+    bool hiClip = IsClipped(r, SA_HI0) || IsClipped(r, SA_HI1);
+    bool loClip = IsClipped(r, SA_LO0) || IsClipped(r, SA_LO1);
+
+    CalibrateGainRatio(r, hiClip, loClip);
+    SelectPath(r, hiClip);
+
+    float v0 = gUseLow ? r->rms_mV[SA_LO0] * gGainRatio[0] : r->rms_mV[SA_HI0];
+    float v1 = gUseLow ? r->rms_mV[SA_LO1] * gGainRatio[1] : r->rms_mV[SA_HI1];
+    float avg_mV0 = RunningAverage_AddSample(avgCh0, v0);
+    float avg_mV1 = RunningAverage_AddSample(avgCh1, v1);
     bool active = false;
 
-    LOG_PutString("AVG CH0=");
-    LOG_PrintNumber((uint32_t)avg_mV0);
-    LOG_PutString("mV, AVG CH1=");
-    LOG_PrintNumber((uint32_t)avg_mV1);
-    LOG_PutString("mV");
+    LOG_PutString(gUseLow ? "P=LO S2=" : "P=HI S2=");
+    LOG_PrintFloat(r->rms_mV[SA_HI0], 1);
+    LOG_PutString("/");
+    LOG_PrintFloat(r->rms_mV[SA_HI1], 1);
+    LOG_PutString(" S1=");
+    LOG_PrintFloat(r->rms_mV[SA_LO0], 1);
+    LOG_PutString("/");
+    LOG_PrintFloat(r->rms_mV[SA_LO1], 1);
+    LOG_PutString(" K=");
+    LOG_PrintFloat(gGainRatio[0], 1);
+    LOG_PutString("/");
+    LOG_PrintFloat(gGainRatio[1], 1);
+    LOG_PutString(" AVG=");
+    LOG_PrintNumber((uint32_t)(avg_mV0 + 0.5f));
+    LOG_PutString("/");
+    LOG_PrintNumber((uint32_t)(avg_mV1 + 0.5f));
+    if (hiClip) {
+        LOG_PutString(" CLIP2");
+    }
+    if (loClip) {
+        LOG_PutString(" CLIP1");     /* even stage 1 clipped: reading unreliable */
+    }
 
-    int32_t totalRms = (int32_t)avg_mV0 + (int32_t)avg_mV1;
-    if (totalRms >= RMS_THRESHOLD_mV) {
+    float totalRms = avg_mV0 + avg_mV1;
+    if (totalRms >= (float)RMS_THRESHOLD_mV) {
         active = true;
-        int32_t diff = (int32_t)avg_mV0 - (int32_t)avg_mV1;
-        int32_t diffAbs = diff < 0 ? -diff : diff;
-        LOG_PutString(", DIFF=");
-        LOG_PrintNumber((uint32_t)diffAbs);
-        LOG_PutString("mV");
-
         /* Position = (ch0 - ch1) / (ch0 + ch1) */
-        float position_mm = ((float)diff / (float)totalRms) * LENGTH_MM;
+        float position_mm = ((avg_mV0 - avg_mV1) / totalRms) * LENGTH_MM;
 
         Chirp_SetMode(position_mm, true);
         SetLEDsForPosition(position_mm, true);
 
-        LOG_PutString(", POS=");
+        LOG_PutString(" POS=");
         LOG_PrintFloat(position_mm, 2);
         LOG_PutString("mm");
     } else {
-        LOG_PutString(", DIFF=N/A (below threshold)");
+        LOG_PutString(" below");
         Chirp_SetMode(0.0f, false);
         SetLEDsForPosition(0.0f, false);
     }

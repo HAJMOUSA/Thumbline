@@ -13,10 +13,13 @@
 static uint16_t sHann[HANN_HALF + 1U];
 static int32_t  sHannSum;               /* sum of w[n] over the whole block */
 
-/* Narrowband accumulators (windowed), per channel */
-static int64_t sI[2], sQ[2];
+/* Narrowband accumulators (windowed), per signal */
+static int64_t sI[SA_NSIG], sQ[SA_NSIG];
 
-/* Discriminator state (unwindowed ch0+ch1, per SA_SUB sub-block) */
+/* Raw code extremes per signal, for clip detection */
+static uint16_t sMin[SA_NSIG], sMax[SA_NSIG];
+
+/* Discriminator state (unwindowed hi0+hi1, per SA_SUB sub-block) */
 static int32_t sSubI, sSubQ;
 static int32_t sPrevI, sPrevQ;
 static bool    sHavePrev;
@@ -42,8 +45,12 @@ void SignalAnalyzer_Init(void) {
 }
 
 void SignalAnalyzer_Restart(void) {
-    sI[0] = sI[1] = 0;
-    sQ[0] = sQ[1] = 0;
+    for (uint32_t s = 0; s < SA_NSIG; s++) {
+        sI[s] = 0;
+        sQ[s] = 0;
+        sMin[s] = 0xFFFFU;
+        sMax[s] = 0U;
+    }
     sSubI = sSubQ = 0;
     sPrevI = sPrevQ = 0;
     sHavePrev = false;
@@ -70,11 +77,13 @@ static void finishBlock(float fs_Hz, SignalResult *out) {
     const float invSqrt2 = 0.70710678f;
 
     /* Windowed DFT of A*cos(): |X| = (A/2) * sum(w)  ->  A = 2|X| / sum(w) */
-    for (int ch = 0; ch < 2; ch++) {
-        float fi = (float)sI[ch];
-        float fq = (float)sQ[ch];
+    for (uint32_t s = 0; s < SA_NSIG; s++) {
+        float fi = (float)sI[s];
+        float fq = (float)sQ[s];
         float peak = 2.0f * sqrtf(fi * fi + fq * fq) / (float)sHannSum;
-        out->rms_mV[ch] = peak * lsb_mV * invSqrt2;
+        out->rms_mV[s] = peak * lsb_mV * invSqrt2;
+        out->minRaw[s] = sMin[s];
+        out->maxRaw[s] = sMax[s];
     }
 
     /* Unwindowed SA_SUB-sample DFT of A*cos(): |Z| = A * SA_SUB / 2 */
@@ -92,34 +101,57 @@ static void finishBlock(float fs_Hz, SignalResult *out) {
     out->coherence = (pairEnergy > 0.0f) ? sqrtf(di * di + dq * dq) / pairEnergy : 0.0f;
 }
 
-bool SignalAnalyzer_ProcessChunk(const uint16_t *ch0, const uint16_t *ch1,
+/* Track raw extremes of the four samples p[0], p[2], p[4], p[6] */
+static inline void minMax4(uint32_t s, const uint16_t *p) {
+    uint16_t lo = sMin[s], hi = sMax[s];
+    for (uint32_t k = 0; k < 8U; k += 2U) {
+        uint16_t v = p[k];
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    sMin[s] = lo;
+    sMax[s] = hi;
+}
+
+/* Mix four consecutive samples p[0], p[2], p[4], p[6] of one signal.
+ * Reference 1, -j, -1, +j: I += x0 - x2, Q += x3 - x1.
+ * |w*x| <= 32767*2048, so each difference fits in int32. */
+static inline void mix4(uint32_t s, const uint16_t *p,
+                        int32_t w0, int32_t w1, int32_t w2, int32_t w3) {
+    int32_t x0 = (int32_t)p[0] - ADC_MID;
+    int32_t x1 = (int32_t)p[2] - ADC_MID;
+    int32_t x2 = (int32_t)p[4] - ADC_MID;
+    int32_t x3 = (int32_t)p[6] - ADC_MID;
+    sI[s] += (int64_t)(w0 * x0 - w2 * x2);
+    sQ[s] += (int64_t)(w3 * x3 - w1 * x1);
+}
+
+bool SignalAnalyzer_ProcessChunk(const uint16_t *adc0, const uint16_t *adc1,
                                  float fs_Hz, SignalResult *out) {
     uint32_t n = sChunk * SA_CHUNK;
 
     for (uint32_t i = 0; i < SA_CHUNK; i += 4U, n += 4U) {
-        int32_t a0 = (int32_t)ch0[i]      - ADC_MID;
-        int32_t a1 = (int32_t)ch0[i + 1U] - ADC_MID;
-        int32_t a2 = (int32_t)ch0[i + 2U] - ADC_MID;
-        int32_t a3 = (int32_t)ch0[i + 3U] - ADC_MID;
-        int32_t b0 = (int32_t)ch1[i]      - ADC_MID;
-        int32_t b1 = (int32_t)ch1[i + 1U] - ADC_MID;
-        int32_t b2 = (int32_t)ch1[i + 2U] - ADC_MID;
-        int32_t b3 = (int32_t)ch1[i + 3U] - ADC_MID;
+        const uint16_t *a = &adc0[2U * i];      /* a[2k] = hi0, a[2k+1] = lo0 */
+        const uint16_t *b = &adc1[2U * i];      /* b[2k] = hi1, b[2k+1] = lo1 */
 
         int32_t w0 = hann(n);
         int32_t w1 = hann(n + 1U);
         int32_t w2 = hann(n + 2U);
         int32_t w3 = hann(n + 3U);
 
-        /* Reference 1, -j, -1, +j: I += x0 - x2, Q += x3 - x1.
-         * |w*x| <= 32767*2048, so each difference fits in int32. */
-        sI[0] += (int64_t)(w0 * a0 - w2 * a2);
-        sQ[0] += (int64_t)(w3 * a3 - w1 * a1);
-        sI[1] += (int64_t)(w0 * b0 - w2 * b2);
-        sQ[1] += (int64_t)(w3 * b3 - w1 * b1);
+        mix4(SA_HI0, a,      w0, w1, w2, w3);
+        mix4(SA_LO0, a + 1,  w0, w1, w2, w3);
+        mix4(SA_HI1, b,      w0, w1, w2, w3);
+        mix4(SA_LO1, b + 1,  w0, w1, w2, w3);
 
-        sSubI += (a0 + b0) - (a2 + b2);
-        sSubQ += (a3 + b3) - (a1 + b1);
+        minMax4(SA_HI0, a);
+        minMax4(SA_LO0, a + 1);
+        minMax4(SA_HI1, b);
+        minMax4(SA_LO1, b + 1);
+
+        /* Discriminator on the high-gain pair (phase survives clipping) */
+        sSubI += ((int32_t)a[0] + b[0]) - ((int32_t)a[4] + b[4]);
+        sSubQ += ((int32_t)a[6] + b[6]) - ((int32_t)a[2] + b[2]);
         if (((i + 4U) % SA_SUB) == 0U) {
             subBlockDone();
         }
@@ -141,23 +173,26 @@ void RunningAverage_Init(RunningAverage *avg, uint8_t window_size) {
     avg->size = window_size;
     avg->index = 0;
     avg->count = 0;
-    avg->sum = 0;
+    avg->sum = 0.0f;
     for (int i = 0; i < 16; i++) {
-        avg->window[i] = 0;
+        avg->window[i] = 0.0f;
     }
 }
 
-int16_t RunningAverage_AddSample(RunningAverage *avg, int16_t sample) {
+float RunningAverage_AddSample(RunningAverage *avg, float sample) {
     if (avg == 0) return sample;
     uint8_t size = avg->size ? avg->size : 1;
 
-    avg->sum -= avg->window[avg->index];
     avg->window[avg->index] = sample;
-    avg->sum += sample;
-
     avg->index = (uint8_t)((avg->index + 1U) % size);
     if (avg->count < size) {
         avg->count++;
     }
-    return (int16_t)(avg->sum / avg->count);
+    /* Re-sum the (at most 16) entries so float rounding can't accumulate */
+    float sum = 0.0f;
+    for (uint8_t i = 0; i < avg->count; i++) {
+        sum += avg->window[i];
+    }
+    avg->sum = sum;
+    return sum / (float)avg->count;
 }

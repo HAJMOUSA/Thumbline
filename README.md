@@ -11,15 +11,23 @@ Firmware for the ThumbLine sensor board (MSPM0G310x, VSSOP-20). Eight photodiode
 - **Frequency tracking:** a phase discriminator on 64-sample sub-blocks (range +-244 Hz) measures the tone's offset from fs/4. When the signal is a clean tone (coherence >= 0.7, >= 5 mV), the timer period is trimmed (one count is about 7.6 Hz, limits 1008..1040) so the tone stays centred despite the internal oscillator's tolerance. Each retune is logged.
 - **Position:** (CH0 - CH1) / (CH0 + CH1) x `LENGTH_MM`, active when CH0 + CH1 >= `RMS_THRESHOLD_mV` (35 mV RMS).
 
+## Dual-gain sampling (quad-ADC branch)
+
+- Each ADC converts a two-step sequence per timer trigger: stage 2 (high gain) then the stage-1 tap (low gain, about 40× less). All four signals go through the same detector, with their raw min/max recorded per block.
+- Stage 2 is used unless any of its samples comes within 40 codes of 0 or 4095. Then both channels switch to stage 1, scaled by the measured stage-2/stage-1 gain ratio `K`, so levels stay in stage-2-equivalent mV. The ratio is measured per channel whenever both paths are valid (starts at 40.7). It returns to stage 2 once the predicted stage-2 level stays under 450 mV for 3 blocks.
+- UART log per block: `P=HI|LO S2=<ch0>/<ch1> S1=<ch0>/<ch1> K=<k0>/<k1> AVG=<ch0>/<ch1> [CLIP2] [CLIP1] POS=<mm>|below`. S2/S1 are tone RMS in mV at the ADC pins; with the source off they give the noise floor.
+
 ## Pin map
 
 | Function | Pin | Notes |
 |---|---|---|
-| SENSOR1_CH2 -> ADC0 ch1 | PA26 | |
-| SENSOR1_CH1 -> ADC1 ch3 | PA18 | Also the BSL invoke pin: keep it low at reset |
+| SENSOR1_CH2, stage 2 (high gain) -> ADC0 ch1 (MEM0) | PA26 | |
+| Channel 2 stage-1 tap (low gain) -> ADC0 ch3 (MEM1) | PA24 | Quad-ADC branch. Feed through 4.02 kΩ like R22/R32 |
+| SENSOR1_CH1, stage 2 (high gain) -> ADC1 ch3 (MEM0) | PA18 | Also the BSL invoke pin: keep it low at reset |
+| Channel 1 stage-1 tap (low gain) -> ADC1 ch8 (MEM1) | PA22 | Quad-ADC branch. Was the red LED. Feed through 4.02 kΩ |
 | Power enable | PA27 | High at boot: IC2 VSET (3.0 V MCU rail) and IC3 EN (+5 V boost for the analog front end and RGB LED) |
 | Buzzer LS1 | PA23 / PA5 | TIMG0 CCP0 on PA23; PA5 carries the same signal inverted in IOMUX (differential drive) |
-| LEDs (active-low, common anode on +5 V) | PA12 blue, PA17 green, PA22 red | Blue = negative, green = centred, red = positive |
+| LEDs (active-low, common anode on +5 V) | PA12 blue, PA17 green, PA6 red | Blue = negative, green = centred, red = positive. Red moved from PA22 on the quad-ADC branch |
 | Green heartbeat | PA17 | TIMA1 CCP0 PWM, fades once per 5 s while no signal is present |
 | UART0 log | PA10 TX, PA11 RX | 115200 8N1 |
 | SWD | PA19 SWDIO, PA20 SWCLK | |
